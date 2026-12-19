@@ -15,8 +15,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: backend/go.mod
+      - name: Build Go backend (linux)
+        run: go -C backend build -trimpath -ldflags "-s -w" -o bin/ccp-console ./cmd/ccp-console
       - name: Run backend tests (mock upstream, no real key)
         run: npm test
+        env:
+          CCP_BIN: ${{ github.workspace }}/backend/bin/ccp-console
 
   build:
     needs: test
@@ -38,27 +46,22 @@ jobs:
       - name: Build WebUI (Umi Max / antd 6 / ProComponents 3)
         run: npm --prefix ui run build
 
-      - name: Embed UI into server/ui-bundle.mjs
+      - name: Embed UI into Go backend
         run: node scripts/embed-ui.mjs
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          bun-version: latest
+          go-version: '1.24'
+          cache-dependency-path: backend/go.mod
 
-      - name: Compile single-file binary (linux x64)
-        run: |
-          mkdir -p dist-bin
-          bun build --compile --minify --target bun proxy.mjs --outfile dist-bin/ccp-console-linux-x64
-
-      - name: Compile single-file binary (linux arm64)
-        run: |
-          bun build --compile --minify --target bun-linux-arm64 proxy.mjs --outfile dist-bin/ccp-console-linux-arm64
+      - name: Compile single-file binaries (go build, embedded UI)
+        run: node scripts/build-bin.mjs
 
       - name: Generate checksums.txt (SHA-256)
         run: |
           cd dist-bin
-          sha256sum ccp-console-linux-x64 ccp-console-linux-arm64 > checksums.txt
+          sha256sum ccp-console-linux-x64 ccp-console-linux-arm64 ccp-console-windows-x64.exe ccp-console-darwin-arm64 > checksums.txt
           cat checksums.txt
 
       - name: Upload binaries
@@ -74,6 +77,8 @@ jobs:
           files: |
             dist-bin/ccp-console-linux-x64
             dist-bin/ccp-console-linux-arm64
+            dist-bin/ccp-console-windows-x64.exe
+            dist-bin/ccp-console-darwin-arm64
             dist-bin/checksums.txt
           generate_release_notes: true
 

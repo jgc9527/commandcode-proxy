@@ -1,0 +1,402 @@
+// admin/routes.go 对应 admin/routes.mjs：管理面 API（/admin/api/*）。
+package admin
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"ccp-console/internal/config"
+	"ccp-console/internal/handlers"
+	"ccp-console/internal/httpx"
+	"ccp-console/internal/keystore"
+	"ccp-console/internal/logging"
+	"ccp-console/internal/state"
+	"ccp-console/internal/telemetry"
+	"ccp-console/internal/upstream"
+)
+
+const maxSSE = 32
+
+var (
+	sseClients atomic.Int64
+	reqIDRe    = regexp.MustCompile(`^/admin/api/requests/([A-Za-z0-9_]+)$`)
+	keyHashRe  = regexp.MustCompile(`^/admin/api/keys/([a-f0-9]{8,16})$`)
+)
+
+func rssMB() int {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int(m.Sys / 1048576)
+}
+
+func upstreamProxyLabel() string {
+	cfg := config.Get()
+	if cfg.UpstreamProxy != "" {
+		return upstream.RedactProxyURL(cfg.UpstreamProxy)
+	}
+	return "直连"
+}
+
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Host
+}
+
+// OverviewPayload 构造 /admin/api/overview 与 SSE metrics 帧。
+func OverviewPayload() map[string]any {
+	cfg := config.Get()
+	ws := telemetry.Window()
+	cat := handlers.GetModelCatalog()
+	vs := upstream.VersionState()
+	proxyErr := upstream.ValidateUpstreamProxy()
+	now := time.Now().UnixMilli()
+	modelCount := len(handlers.BuiltinModels)
+	modelVersion := any(nil)
+	modelFetched := any(nil)
+	modelSource := "builtin"
+	if cfg.UseProviderModels {
+		modelSource = "builtin"
+	} else {
+		modelSource = "builtin-off"
+	}
+	if cat != nil {
+		modelCount = len(cat.Models)
+		modelVersion = cat.Version
+		modelFetched = cat.FetchedAt
+		modelSource = "provider"
+	}
+	var versionChecked any = nil
+	if v, ok := vs["lastCheckedAt"]; ok && v != nil {
+		versionChecked = v
+	}
+	var versionSource any = nil
+	if v, ok := vs["source"]; ok && v != nil {
+		versionSource = v
+	} else if pinned, _ := vs["pinned"].(bool); pinned {
+		versionSource = "pinned"
+	}
+	versionError := vs["lastError"]
+	ok := proxyErr == nil && versionError == nil
+	return map[string]any{
+		"ts": now, "version": config.AppVersion,
+		"uptimeMs": now - config.StartedAt(), "rssMB": rssMB(),
+		"inflight": state.GetInflight(), "maxInflight": cfg.MaxInflight,
+		"rps": ws.RPS, "rpm": ws.RPM, "req1m": ws.Req1m, "errorRate1m": ws.ErrorRate1m, "p50Ms": ws.P50Ms,
+		"spark": ws.Spark,
+		"retry": map[string]any{"rewinds": state.RetryRewinds(), "recovered": state.RetryRecovered()},
+		"consecutiveTimeouts": state.GetConsecutiveTimeouts(),
+		"upstream": map[string]any{
+			"base": cfg.APIBase, "host": hostOf(cfg.APIBase), "version": vs["version"],
+			"versionSource": versionSource, "versionCheckedAt": versionChecked, "versionError": versionError,
+			"ok": ok, "proxy": upstreamProxyLabel(),
+		},
+		"models": map[string]any{
+			"count": modelCount, "version": modelVersion, "source": modelSource,
+			"fetchedAt": modelFetched, "refreshIntervalMs": cfg.ModelRefreshIntervalMs,
+		},
+		"requests": telemetry.Count(), "keys": keystore.Count(),
+		"webSearch": cfg.WebSearch, "zdr": cfg.ZDR, "logLevel": cfg.LogLevel,
+	}
+}
+
+func readJSON(r *http.Request) (map[string]any, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 1<<20 {
+		return nil, fmt.Errorf("too large")
+	}
+	if len(body) == 0 {
+		return map[string]any{}, nil
+	}
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return nil, fmt.Errorf("Invalid JSON body")
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("Invalid JSON body")
+	}
+	return m, nil
+}
+
+// Handle 处理 /admin/api/* 请求。
+func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
+	path := u.Path
+	method := r.Method
+	w.Header().Set("Cache-Control", "no-store")
+
+	// ── 登录 / 会话（无需认证） ──
+	if path == "/admin/api/session" {
+		switch method {
+		case "POST":
+			if !SameOrigin(r) {
+				httpx.SendJSON(w, 403, map[string]any{"error": "跨站请求被拒绝"})
+				return
+			}
+			body, _ := readJSON(r)
+			token, _ := body["token"].(string)
+			ok, sid, status, errMsg := Login(token, ClientIP(r))
+			if !ok {
+				logging.Log("warn", "Admin login failed", map[string]any{"ip": ClientIP(r)})
+				httpx.SendJSON(w, status, map[string]any{"error": errMsg})
+				return
+			}
+			w.Header().Set("Set-Cookie", SessionCookie(sid))
+			logging.Log("info", "Admin login", map[string]any{"ip": ClientIP(r)})
+			httpx.SendJSON(w, 200, map[string]any{"ok": true})
+		case "GET":
+			httpx.SendJSON(w, 200, map[string]any{
+				"authenticated": IsAuthed(r), "version": config.AppVersion,
+				"startedAt": config.StartedAt(), "uiBuild": "",
+			})
+		case "DELETE":
+			Logout(r)
+			w.Header().Set("Set-Cookie", ClearCookie())
+			httpx.SendJSON(w, 200, map[string]any{"ok": true})
+		default:
+			httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
+		}
+		return
+	}
+
+	if !IsAuthed(r) {
+		httpx.SendJSON(w, 401, map[string]any{"error": "未登录或会话已过期"})
+		return
+	}
+	mutating := method != "GET" && method != "HEAD" && method != "OPTIONS"
+	if mutating && !SameOrigin(r) {
+		httpx.SendJSON(w, 403, map[string]any{"error": "跨站请求被拒绝"})
+		return
+	}
+
+	q := u.Query()
+	switch {
+	case path == "/admin/api/overview" && method == "GET":
+		httpx.SendJSON(w, 200, OverviewPayload())
+	case path == "/admin/api/events" && method == "GET":
+		handleEvents(w, r)
+	case path == "/admin/api/requests" && method == "GET":
+		limit := 100
+		if v := q.Get("limit"); v != "" {
+			fmt.Sscanf(v, "%d", &limit)
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		httpx.SendJSON(w, 200, map[string]any{"items": telemetry.Query(telemetry.QueryOpts{
+			Protocol: q.Get("protocol"), Outcome: q.Get("outcome"), Model: q.Get("model"), Q: q.Get("q"), Before: q.Get("before"), Limit: limit,
+		})})
+	case reqIDRe.MatchString(path) && method == "GET":
+		m := reqIDRe.FindStringSubmatch(path)
+		rec, ok := telemetry.Get(m[1])
+		if !ok {
+			httpx.SendJSON(w, 404, map[string]any{"error": "请求记录不存在（可能已被环形缓冲淘汰）"})
+			return
+		}
+		httpx.SendJSON(w, 200, rec)
+	case path == "/admin/api/keys" && method == "GET":
+		cfg := config.Get()
+		httpx.SendJSON(w, 200, map[string]any{"items": keystore.List(), "maxInflight": cfg.MaxInflight})
+	case keyHashRe.MatchString(path) && method == "DELETE":
+		m := keyHashRe.FindStringSubmatch(path)
+		key, ok := keystore.Reset(m[1])
+		if !ok {
+			httpx.SendJSON(w, 404, map[string]any{"error": "未找到该密钥状态"})
+			return
+		}
+		logging.Log("info", "Key state reset via admin", map[string]any{"keyPrefix": key})
+		httpx.SendJSON(w, 200, map[string]any{"ok": true})
+	case path == "/admin/api/models" && method == "GET":
+		cfg := config.Get()
+		cat := handlers.GetModelCatalog()
+		models := handlers.BuiltinModels
+		source := "builtin"
+		if !cfg.UseProviderModels {
+			source = "builtin"
+		}
+		var version any = nil
+		var fetchedAt any = nil
+		if cat != nil {
+			models = cat.Models
+			source = "provider"
+			version = cat.Version
+			fetchedAt = cat.FetchedAt
+		}
+		httpx.SendJSON(w, 200, map[string]any{
+			"source": source, "version": version, "fetchedAt": fetchedAt,
+			"refreshIntervalMs": cfg.ModelRefreshIntervalMs, "useProviderModels": cfg.UseProviderModels,
+			"error": nil, "models": models,
+		})
+	case path == "/admin/api/models/refresh" && method == "POST":
+		apiKey := ""
+		if m := regexp.MustCompile(`user_[a-zA-Z0-9_-]+`).FindString(r.Header.Get("Authorization")); m != "" {
+			apiKey = m
+		}
+		if apiKey == "" {
+			apiKey = config.Get().APIKey
+		}
+		handlers.RefreshModelsNow(apiKey)
+		cat := handlers.GetModelCatalog()
+		source := "builtin"
+		var version any = nil
+		var fetchedAt any = nil
+		count := len(handlers.BuiltinModels)
+		if cat != nil {
+			source = "provider"
+			version = cat.Version
+			fetchedAt = cat.FetchedAt
+			count = len(cat.Models)
+		}
+		httpx.SendJSON(w, 200, map[string]any{"ok": true, "error": nil, "source": source, "version": version, "fetchedAt": fetchedAt, "count": count})
+	case path == "/admin/api/config" && method == "GET":
+		httpx.SendJSON(w, 200, config.Snapshot())
+	case path == "/admin/api/config" && method == "PUT":
+		body, err := readJSON(r)
+		if err != nil {
+			httpx.SendJSON(w, 400, map[string]any{"error": "需要 JSON 对象"})
+			return
+		}
+		result := config.Update(body)
+		if result.FingerprintChanged {
+			keystore.Clear()
+		}
+		if result.OK {
+			fields := []string{}
+			for k := range result.Applied {
+				if k != "adminToken" {
+					fields = append(fields, k)
+				}
+			}
+			if len(fields) > 0 {
+				logging.Log("info", "Config updated via admin", map[string]any{"fields": fields})
+				upstream.ScheduleVersionRefresh()
+			}
+		}
+		status := 200
+		if !result.OK {
+			status = 400
+		}
+		httpx.SendJSON(w, status, result)
+	case path == "/admin/api/logs" && method == "GET":
+		limit := 200
+		if v := q.Get("limit"); v != "" {
+			fmt.Sscanf(v, "%d", &limit)
+		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		before := int64(0)
+		hasBefore := false
+		if v := q.Get("before"); v != "" {
+			if n, err := parseInt64(v); err == nil {
+				before = n
+				hasBefore = true
+			}
+		}
+		items := logging.Query(q.Get("level"), limit, before, hasBefore)
+		cfg := config.Get()
+		httpx.SendJSON(w, 200, map[string]any{"items": items, "seq": logging.RingSeqNow(), "cap": logging.RingCap, "level": cfg.LogLevel})
+	case path == "/admin/api/logs/download" && method == "GET":
+		level := q.Get("level")
+		if level == "" {
+			level = "all"
+		}
+		ts := strings.NewReplacer(":", "-", ".", "-").Replace(time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="ccp-logs-`+ts+`.txt"`)
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, logging.Export(level))
+	default:
+		httpx.SendJSON(w, 404, map[string]any{"error": "Not found"})
+	}
+}
+
+func parseInt64(s string) (int64, error) {
+	var n int64
+	_, err := fmt.Sscanf(s, "%d", &n)
+	return n, err
+}
+
+var sseMu sync.Mutex
+
+func handleEvents(w http.ResponseWriter, r *http.Request) {
+	if sseClients.Load() >= maxSSE {
+		httpx.SendJSON(w, 503, map[string]any{"error": "SSE 连接数已满"})
+		return
+	}
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	_, _ = io.WriteString(w, ": connected\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+	sseClients.Add(1)
+	var closed atomic.Bool
+	var writeMu sync.Mutex
+	send := func(evt string, data any) {
+		if closed.Load() {
+			return
+		}
+		b, _ := json.Marshal(data)
+		writeMu.Lock()
+		_, err := io.WriteString(w, "event: "+evt+"\ndata: "+string(b)+"\n\n")
+		if err == nil && flusher != nil {
+			flusher.Flush()
+		}
+		writeMu.Unlock()
+		if err != nil {
+			closed.Store(true)
+		}
+	}
+	unsubLog := logging.Subscribe(func(e logging.Entry) { send("log", e) })
+	unsubReq := telemetry.Subscribe(func(rec telemetry.Record) { send("request", rec) })
+	metricsTicker := time.NewTicker(time.Second)
+	hbTicker := time.NewTicker(15 * time.Second)
+	defer func() {
+		closed.Store(true)
+		unsubLog()
+		unsubReq()
+		metricsTicker.Stop()
+		hbTicker.Stop()
+		sseClients.Add(-1)
+	}()
+	done := r.Context().Done()
+	for {
+		select {
+		case <-done:
+			return
+		case <-metricsTicker.C:
+			send("metrics", OverviewPayload())
+		case <-hbTicker.C:
+			if !closed.Load() {
+				writeMu.Lock()
+				_, err := io.WriteString(w, ": keepalive\n\n")
+				if err == nil && flusher != nil {
+					flusher.Flush()
+				}
+				writeMu.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}
+}

@@ -6,16 +6,17 @@ Command Code API 反代 + WebUI 控制台（v2）。兼容 OpenAI Chat Completio
 - **管理面 API**（`/admin/api/*`）：单管理员令牌 + HttpOnly Cookie 会话，无 CORS 通配
 - **遥测**：请求环形缓冲（2000 条，仅元数据）、日志环（1000 行）、SSE `/admin/api/events`
 - **运行时配置**：改配置立即写回 `config.json` 并热生效（仅 host/port 需重启）
-- **单文件可执行**：前端构建产物内嵌进 Node 代码，再由 `bun build --compile` 打成**一个二进制**（Windows / Linux x64 / arm64）
+- **Go 后端 + 单文件可执行**：后端是零依赖 Go（`backend/`），前端构建产物用 `go:embed` 内嵌，`go build` 交叉编译成**一个静态二进制**（Linux x64 / arm64、Windows x64、macOS arm64，约 8–12 MB）
 
 > 原 v1 单文件版本与完整协议说明保留在 [README_legacy.md](./README_legacy.md)。
 
 ## 快速开始
 
-### 方式 A：源码运行（Node ≥ 18，零依赖）
+### 方式 A：Go 源码运行（Go ≥ 1.24，零依赖）
 
 ```bash
-npm start                          # 监听 0.0.0.0:3050
+go -C backend build -o bin/ccp-console ./cmd/ccp-console && ./backend/bin/ccp-console
+# 或带内嵌前端：npm run build:ui && npm run embed && npm run build:go
 # 首次启动会生成 adminToken 写入 config.json —— 打开 http://127.0.0.1:3050/ui/ 用令牌登录
 ```
 
@@ -56,34 +57,35 @@ GitHub Actions（`.github/workflows/build.yml`）在每次 push 时构建：
 
 | 产物 | 来源 |
 |---|---|
-| `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `checksums.txt` | 每个 commit 的 workflow artifact；`v*` tag 还会挂到 GitHub Release（附 `checksums.txt`，安装脚本强制校验） |
+| `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `ccp-console-windows-x64.exe` / `ccp-console-darwin-arm64` / `checksums.txt` | 每个 commit 的 workflow artifact；`v*` tag 还会挂到 GitHub Release（附 `checksums.txt`，安装脚本强制校验） |
 | `ghcr.io/jgc9527/commandcode-proxy:latest` / `:release` | `release` 分支与 `v*` tag 的多架构镜像 |
 
-二进制用法：把可执行文件放到任意目录直接运行（`config.json` 放在同目录或 `CCP_ROOT` 指定目录；首次启动自动生成 adminToken 并写入 config.json）。
+二进制用法：把可执行文件放到任意目录直接运行（`config.json` 放在同目录或 `CCP_ROOT` 指定目录；首次启动自动生成 adminToken 并写入 config.json）。Windows 下直接双击运行 `ccp-console-windows-x64.exe`，`config.json` 在它同目录即可。
 
 ## 目录结构
 
 ```
 ccp-console/
-├─ proxy.mjs                 # 入口：路由、管理面挂载、启动
-├─ server/
-│  ├─ runtime.mjs            # 配置加载/校验/热重算/原子写回；首次生成 adminToken
-│  ├─ logger.mjs             # 级别过滤 + 日志环 + SSE 订阅
-│  ├─ telemetry.mjs          # 请求环、秒桶、窗口聚合
-│  ├─ state.mjs / util.mjs / errors.mjs / http.mjs
-│  ├─ fingerprint.mjs / keystore.mjs / envelope.mjs / upstream.mjs
-│  ├─ translate-common.mjs / translate-openai.mjs / translate-anthropic.mjs / translate-responses.mjs
-│  ├─ web-search.mjs / models-builtin.mjs
-│  ├─ handlers-chat.mjs / handlers-messages.mjs / handlers-responses.mjs / handlers-models.mjs
-│  ├─ telemetry-hooks.mjs    # wrapHandler：统一计时/字节/usage/outcome → recordRequest
-│  ├─ admin/{auth,routes,static}.mjs
-│  └─ ui-bundle.mjs          # 构建时生成（gitignore）：内嵌 WebUI
+├─ backend/                  # Go 后端（module ccp-console，零第三方依赖）
+│  ├─ go.mod
+│  ├─ cmd/ccp-console/       # main：路由、管理面挂载、静态托管（embedui tag 时 //go:embed ui-dist）
+│  ├─ cmd/genbundle/         # ui-dist → bundle.json（Docker/CI 用）
+│  └─ internal/
+│     ├─ config/             # 配置加载/校验/热重算/原子写回；首次生成 adminToken
+│     ├─ logging/            # 级别过滤 + 日志环 + SSE 订阅
+│     ├─ telemetry/          # 请求环、秒桶、窗口聚合
+│     ├─ state/ util/ httpx/ apierr/
+│     ├─ fingerprint/ keystore/ envelope/ upstream/
+│     ├─ translate/          # common / openai / anthropic / responses 翻译器
+│     ├─ websearch/
+│     ├─ handlers/           # chat / messages / responses / models + WrapHandler 遥测
+│     └─ admin/              # auth（令牌+Cookie 会话）、routes（/admin/api/*）、static（UI 托管）
 ├─ ui/                       # Ant Design Pro v6 裁剪：Umi Max 4.7 + antd 6.6 + ProComponents 3.1 + antd-style 4
 │  ├─ config/{config,routes,defaultSettings}.ts
 │  └─ src/{app.tsx,access.ts,services/admin.ts,hooks/useAdminEvents.ts,components/SignalRail.tsx,components/kit.tsx,pages/*}
-├─ scripts/embed-ui.mjs      # ui/dist → server/ui-bundle.mjs
-├─ scripts/build-bin.mjs     # bun build --compile → dist-bin/ccp-console[.exe]
-├─ test/                     # 原 173 个测试 + admin.test.mjs（9 个控制面测试）
+├─ scripts/embed-ui.mjs      # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json + 原文件）
+├─ scripts/build-bin.mjs     # go build 交叉编译 → dist-bin/ccp-console-*
+├─ test/                     # 原 173 个测试 + admin.test.mjs（9 个控制面测试），走 mock 上游
 ├─ config.json               # 运行时配置（首次启动写入 adminToken）
 └─ .github/workflows/build.yml
 ```
@@ -135,17 +137,19 @@ ccp-console/
 
 ```bash
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
-npm run embed        # ui/dist → server/ui-bundle.mjs（内嵌进服务端）
-npm run build:bin    # 需要 bun：bun build --compile --minify proxy.mjs → dist-bin/ccp-console[.exe]
-npm test             # node --test test/*.test.mjs（182 个测试，全部走 loopback mock）
+npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
+npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
+npm test             # node --test test/*.test.mjs（182 个测试，启动 Go 二进制 + loopback mock 上游）
+# 测试前先构建测试用二进制：
+go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```
 
 ## 上游仓库与致谢
 
 本项目的反代核心来自 [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy)（MIT）：
-`server/` 中的协议实现（设备指纹、生命周期预请求、上游闪断重试、Web search、模型目录、OpenAI Chat / Responses 与 Anthropic Messages 翻译）均移植自该仓库的 `proxy.mjs`，行为对齐其 173 个测试。完整协议说明与免责声明见 [README_legacy.md](./README_legacy.md)。
+`backend/internal/` 中的协议实现（设备指纹、生命周期预请求、上游闪断重试、Web search、模型目录、OpenAI Chat / Responses 与 Anthropic Messages 翻译）由该仓库的 `proxy.mjs` 逐模块移植为 Go，行为对齐其 173 个测试。完整协议说明与免责声明见 [README_legacy.md](./README_legacy.md)。
 
-v2 在此基础上新增了控制面 WebUI、`/admin/api/*` 管理面、遥测与日志环、运行时热配置，以及单文件二进制与发布工作流。
+v2 在此基础上新增了控制面 WebUI、`/admin/api/*` 管理面、遥测与日志环、运行时热配置、Go 重写后端与单文件二进制发布工作流。
 
 控制台设计系统来自 [Ant Design Pro](https://github.com/ant-design/ant-design-pro)（MIT，v6）：`ui/` 的 Umi Max 配置、ProLayout、antd 主题 token、`createStyles` 约定均沿用其脚手架。
 
@@ -153,7 +157,7 @@ v2 在此基础上新增了控制面 WebUI、`/admin/api/*` 管理面、遥测�
 
 - [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy) 及其贡献者（含 issue #7 / #17 / #18 / #19 / #20 / #25 / #36 / #55 / #76 等修复与 @jinyu2022 的指纹 PR）
 - [ant-design/ant-design-pro](https://github.com/ant-design/ant-design-pro)、[ant-design/ant-design](https://github.com/ant-design/ant-design)、[ant-design/pro-components](https://github.com/ant-design/pro-components)
-- [UmiJS](https://github.com/umijs/umi)、[Bun](https://github.com/oven-sh/bun)（单文件二进制编译）
+- [UmiJS](https://github.com/umijs/umi)、[Go](https://go.dev)（后端与单文件二进制编译）
 
 本项目与 Command Code 官方无关联；仅用于学习与研究，请遵守其服务条款。
 

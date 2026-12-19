@@ -3,22 +3,18 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Command Code Proxy · CCP 控制台 —— OpenAI/Anthropic/Responses 兼容反代 + 控制面 WebUI",
+  "description": "Command Code Proxy · CCP 控制台 —— Go 后端（OpenAI/Anthropic/Responses 兼容反代 + 控制面 WebUI）+ Ant Design Pro v6 前端",
   "license": "MIT",
-  "main": "proxy.mjs",
-  "bin": {
-    "ccp-console": "proxy.mjs"
-  },
   "scripts": {
-    "start": "node proxy.mjs",
-    "dev": "node --watch proxy.mjs",
     "test": "node --test test/*.test.mjs",
     "build:ui": "npm --prefix ui ci && npm --prefix ui run build",
     "embed": "node scripts/embed-ui.mjs",
+    "build:go": "go -C backend build -trimpath -tags embedui -ldflags \"-s -w\" -o ../dist-bin/ccp-console ./cmd/ccp-console",
     "build:bin": "node scripts/build-bin.mjs",
-    "build": "npm run build:ui && npm run embed"
+    "build": "npm run build:ui && npm run embed && npm run build:bin",
+    "start": "node scripts/build-bin.mjs ccp-console-windows-x64.exe && dist-bin/ccp-console-windows-x64.exe"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   }
 }

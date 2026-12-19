@@ -3,10 +3,12 @@ ui/node_modules/
 ui/dist/
 web/dist/
 dist-bin/
-server/ui-bundle.mjs
+backend/bin/
+backend/cmd/ccp-console/ui-dist/
 *.log
 *.bak
 .e2e/
+.e2e-go/
 .DS_Store
 ui/src/.umi/
 ui/src/.umi-production/

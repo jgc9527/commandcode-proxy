@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { mkdtempSync, copyFileSync, existsSync, rmSync, cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, copyFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,17 +102,19 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
   // 自建的临时工作目录用完必须删；调用方传了 cwd 则由调用方负责。
   const ownWorkdir = cwd === undefined;
   const workdir = cwd ?? mkdtempSync(join(tmpdir(), 'ccp-test-'));
-  // v2：项目是 proxy.mjs + server/ 多文件，整目录拷贝进临时 workdir（跳过体积大的目录与 config.json）
-  const hadConfig = existsSync(join(workdir, 'config.json')) ? readFileSync(join(workdir, 'config.json')) : null;
-  cpSync(REPO, workdir, { recursive: true, filter: (src) => src === REPO || !/node_modules|[/\\]ui([/\\]|$)|[/\\]\.git|[/\\]test([/\\]|$)|[/\\]design([/\\]|$)|[/\\]config\.json$/.test(src) });
-  if (hadConfig !== null) writeFileSync(join(workdir, 'config.json'), hadConfig);
-  else copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
-  const child = spawn(process.execPath, ['proxy.mjs'], {
+  // Go 后端：二进制独立运行，workdir 里只需要 config.json（作为 CCP_ROOT）。
+  if (!existsSync(join(workdir, 'config.json'))) {
+    copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
+  }
+  // 可执行文件：优先 CCP_BIN；否则 backend/bin/ccp-console[.exe]（npm test 前先 go build 或 npm run build:go）
+  const bin = process.env.CCP_BIN || join(REPO, 'backend', 'bin', process.platform === 'win32' ? 'ccp-console.exe' : 'ccp-console');
+  const child = spawn(bin, [], {
     cwd: workdir,
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
       CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
       CC_VERSION_REFRESH_MS: '0',        // 不访问 npm registry（版本刷新测试自行覆盖）
+      CCP_ROOT: workdir,
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
