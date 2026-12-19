@@ -1,3 +1,4 @@
 @import "tailwindcss/index.css";
 
+/* 控制台全部页面（登录 + ProLayout 业务页）都在 ./src 下；Umi 的 tailwindcss 插件会把本文件作为入口 import */
 @source "./src";

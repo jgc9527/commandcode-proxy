@@ -68,6 +68,73 @@ canvas {
   display: block;
 }
 
+/* ── 登录舞台（Tailwind 粒子 + 卡片） ── */
+#loginStage {
+  background: var(--bg-layout);
+  transition: background 0.5s;
+  .stage-grid {
+    background-image: linear-gradient(var(--split) 1px, transparent 1px), linear-gradient(90deg, var(--split) 1px, transparent 1px);
+    background-size: 24px 24px;
+    -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 45%, #000 30%, transparent 100%);
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 45%, #000 30%, transparent 100%);
+  }
+  .login-card {
+    position: absolute;
+    z-index: 2;
+    transition: opacity 0.28s ease, transform 0.28s ease;
+  }
+  &.leaving .login-card {
+    opacity: 0;
+    translate: -50% -50%; transform: translateY(-8px) scale(0.985);
+    pointer-events: none;
+  }
+  .login-foot {
+    transition: opacity 0.28s ease;
+  }
+  &.leaving .login-foot {
+    opacity: 0;
+  }
+  &.fadeout {
+    opacity: 0;
+    transition: opacity 0.46s ease;
+    pointer-events: none;
+  }
+  .login-input::placeholder {
+    color: var(--text-4);
+  }
+  .login-err {
+    overflow: hidden;
+    max-height: 0;
+    opacity: 0;
+    transition: max-height 0.2s ease, opacity 0.2s ease, margin-top 0.2s ease;
+    margin-top: 0;
+  }
+  .login-err.show {
+    max-height: 64px;
+    opacity: 1;
+    margin-top: 8px;
+  }
+  .login-card.shake {
+    animation: ccp-shake-x 0.38s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+  }
+}
+@keyframes ccp-shake-x {
+  10%, 90% { translate: -50% -50%; transform: translateX(-1px); }
+  20%, 80% { translate: -50% -50%; transform: translateX(2px); }
+  30%, 50%, 70% { translate: -50% -50%; transform: translateX(-3px); }
+  40%, 60% { translate: -50% -50%; transform: translateX(3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #loginStage .login-card,
+  #loginStage .login-foot,
+  #loginStage .login-err {
+    transition: none !important;
+  }
+  #loginStage .login-card.shake {
+    animation: none !important;
+  }
+}
+
 ul,
 ol {
   list-style: none;

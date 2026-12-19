@@ -51,6 +51,8 @@ export default defineConfig({
   request: {},
   reactQuery: {},
   access: {},
+  // Tailwind CSS v4（@tailwindcss/webpack 4.3.5 预编译，入口 ui/tailwind.css）：登录页粒子舞台与卡片使用工具类
+  tailwindcss: {},
 
   headScripts: [
     { src: '/ui/scripts/loading.js', async: true },

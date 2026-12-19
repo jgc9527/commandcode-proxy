@@ -49,7 +49,8 @@ export default [
     name: 'models',
     icon: 'appstore',
     access: 'canAdmin',
-    component: './models',
+    // 目录不能叫 pages/models：Umi model 插件会把 pages/**/models/** 当作全局 model 预加载
+    component: './model-catalog',
   },
   {
     path: '/logs',

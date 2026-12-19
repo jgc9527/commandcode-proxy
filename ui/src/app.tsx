@@ -8,9 +8,9 @@ import zhCN from 'antd/locale/zh_CN';
 import defaultSettings from '../config/defaultSettings';
 import zhMessages from './locales/zh-CN';
 import { errorConfig } from './requestErrorConfig';
+import { LoginStageHost } from './components/login/LoginStage';
 import { api } from './services/admin';
-
-const loginPath = '/user/login';
+import { loginPath, stripBase } from './utils/route';
 
 export type InitialState = {
   settings?: Partial<LayoutSettings>;
@@ -39,10 +39,12 @@ export async function getInitialState(): Promise<InitialState> {
     return defaultSettings as Partial<LayoutSettings>;
   })();
 
-  if (location.pathname !== loginPath) {
+  const path = stripBase(location.pathname);
+  if (path !== loginPath) {
     const currentUser = await fetchUserInfo();
     if (!currentUser?.authenticated) {
-      history.replace(`${loginPath}?redirect=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+      const target = path + location.search + location.hash;
+      history.replace(`${loginPath}?redirect=${encodeURIComponent(target)}`);
     }
     return { fetchUserInfo, currentUser, settings };
   }
@@ -82,6 +84,8 @@ export const layout: RunTimeLayoutConfig = ({ initialState, setInitialState }) =
       ...s,
       settings: { ...(s?.settings || {}), navTheme: next ? 'realDark' : 'light' },
     }));
+    // 通知 rootContainer 的 ConfigProvider 与登录粒子舞台（uDark）同步切换明暗
+    window.dispatchEvent(new Event('ccp-theme-change'));
   };
   return {
     logo: false as any, // 无图形 logo：侧栏只显示文字字标（评审已否蓝色色块）
@@ -109,8 +113,10 @@ export const layout: RunTimeLayoutConfig = ({ initialState, setInitialState }) =
     ),
     onPageChange: () => {
       const { location } = history;
-      if (!initialState?.currentUser?.authenticated && location.pathname !== loginPath) {
-        history.replace(`${loginPath}?redirect=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+      const path = stripBase(location.pathname);
+      if (!initialState?.currentUser?.authenticated && path !== loginPath) {
+        const target = path + location.search + location.hash;
+        history.replace(`${loginPath}?redirect=${encodeURIComponent(target)}`);
       }
     },
     ...initialState?.settings,
@@ -121,6 +127,22 @@ export const request: RequestConfig = {
   baseURL: '',
   ...errorConfig,
 };
+
+/**
+ * 登录舞台宿主挂在 dataflowProvider 层（Umi 渲染树：rootContainer → outerProvider →
+ * dataflowProvider → accessProvider → i18nProvider → innerProvider → Routes）。
+ * 它位于路由树之外：history.push('/overview') 时路由组件切换，但粒子画布与卡片不被卸载，
+ * 可以在真实总览页上方完成 “卡片碎成粒子 → 散开 → 拼成整页 → 淡出” 的过渡。
+ * 这里也能拿到 useModel('@@initialState') 与 antd ConfigProvider 的 theme token。
+ */
+export function dataflowProvider(container: React.ReactNode) {
+  return (
+    <>
+      {container}
+      <LoginStageHost />
+    </>
+  );
+}
 
 export function rootContainer(container: React.ReactNode) {
   const Wrapper: React.FC = () => {
