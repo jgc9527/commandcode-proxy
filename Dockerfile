@@ -1,7 +1,7 @@
 # ── 阶段 1：构建 WebUI（Umi Max / antd 6 / ProComponents 3） ──
 FROM node:22-alpine AS ui
 WORKDIR /ui
-COPY ui/package.json ui/package-lock.json ./
+COPY ui/package.json ui/package-lock.json ui/.npmrc ./
 RUN npm ci --no-audit --no-fund
 COPY ui/ ./
 RUN npm run build
