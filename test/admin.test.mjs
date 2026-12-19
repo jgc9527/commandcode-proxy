@@ -249,7 +249,8 @@ test('首次启动自动生成 adminToken 并写入 config.json（只生成一�
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-// ── Command Code 账号登录（浏览器回调 + 手动粘贴 API 密钥） ──
+// ── Command Code 账号绑定（控制台「账号」页：浏览器回调 + 手动粘贴 API 密钥） ──
+// 账号绑定不参与控制台登录：除回调外都要求已登录控制台；回调不签发会话 Cookie。
 // mock 上游的 /v1/whoami：带有效 user_ key 返回用户；其它 401。
 async function startWhoamiUpstream() {
   const { startMockUpstream } = await import('./helpers.mjs');
@@ -271,15 +272,20 @@ async function startWhoamiUpstream() {
   });
 }
 
-test('Command Code 账号登录：浏览器回调流程（start → callback → status + 会话 Cookie + 写入 apiKey）', async () => {
+test('Command Code 账号绑定：浏览器回调流程（需登录控制台；start → callback → status；回调不签发会话）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ccp-account-'));
   writeFileSync(join(dir, 'config.json'), JSON.stringify({}));
   const mock = await startWhoamiUpstream();
   const { startProxy } = await import('./helpers.mjs');
   const proxy = await startProxy({ upstreamPort: mock.port, cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN, CC_STUDIO_BASE: 'https://studio.test' } });
+  const auth = { Authorization: 'Bearer ' + TOKEN };
   try {
-    // start：未认证可调用，返回 state 与官方登录地址
-    const st = await fetch(proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: proxy.base } });
+    // 未登录控制台时不能发起/查询账号绑定
+    assert.equal((await fetch(proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: proxy.base } })).status, 401);
+    assert.equal((await fetch(proxy.base + '/admin/api/account/status?state=x')).status, 401);
+    assert.equal((await fetch(proxy.base + '/admin/api/account')).status, 401);
+    // start：已登录可调用，返回 state 与官方登录地址
+    const st = await fetch(proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: proxy.base } });
     assert.equal(st.status, 200);
     const { state, authUrl } = await st.json();
     assert.ok(state && state.length >= 20);
@@ -289,21 +295,20 @@ test('Command Code 账号登录：浏览器回调流程（start → callback →
     assert.equal(u.searchParams.get('mode'), 'redirect');
     assert.equal(u.searchParams.get('callback'), proxy.base + '/admin/api/account/callback');
     // 初始状态 pending
-    const s0 = await (await fetch(proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(state))).json();
+    const s0 = await (await fetch(proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(state), { headers: auth })).json();
     assert.equal(s0.status, 'pending');
     // 错误 state 回调被拒
     const bad = await proxy.get('/admin/api/account/callback?state=wrong&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
     assert.equal(bad.status, 400);
-    // 正确回调
+    // 正确回调：无需控制台认证（由 commandcode.ai 跳转），凭 state 校验
     const cb = await proxy.get('/admin/api/account/callback?state=' + encodeURIComponent(state) + '&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
     assert.equal(cb.status, 200);
     const cbHtml = await cb.text();
-    assert.ok(cbHtml.includes('登录成功'), '回调页面提示登录成功');
+    assert.ok(cbHtml.includes('账号已绑定'), '回调页面提示账号已绑定');
     assert.ok(!cbHtml.includes('user_goodkey123456'), '回调页面不回显完整密钥');
-    const cookie = (cb.headers.get('set-cookie') || '').split(';')[0];
-    assert.ok(cookie.startsWith('ccp_session='), '回调应签发会话 Cookie');
+    assert.equal(cb.headers.get('set-cookie'), null, '账号绑定回调不应签发控制台会话 Cookie');
     // status 变为 ok，且带用户信息（不含密钥）
-    const s1 = await (await fetch(proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(state))).json();
+    const s1 = await (await fetch(proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(state), { headers: auth })).json();
     assert.equal(s1.status, 'ok');
     assert.equal(s1.user.userName, 'alice');
     assert.equal(s1.user.userId, 'u_1');
@@ -312,8 +317,8 @@ test('Command Code 账号登录：浏览器回调流程（start → callback →
     // 写入 config.json 且热生效
     const disk = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf-8'));
     assert.equal(disk.apiKey, 'user_goodkey123456');
-    // 会话 Cookie 可直接访问管理面
-    const ov = await fetch(proxy.base + '/admin/api/overview', { headers: { cookie } });
+    // overview 反映账号状态
+    const ov = await fetch(proxy.base + '/admin/api/overview', { headers: auth });
     assert.equal(ov.status, 200);
     const ovj = await ov.json();
     assert.equal(ovj.account.loggedIn, true);
@@ -321,14 +326,14 @@ test('Command Code 账号登录：浏览器回调流程（start → callback →
     // 无密钥请求走 config.apiKey 回退：不再 401（mock 对 /v1/generate 返回默认 NDJSON）
     const chat = await proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false });
     assert.equal(chat.status, 200, '保存的账号密钥应作为请求的兜底 API key');
-    // 已认证 GET /admin/api/account 与 DELETE 解绑
-    const acc = await (await fetch(proxy.base + '/admin/api/account', { headers: { cookie } })).json();
+    // GET /admin/api/account 与 DELETE 解绑
+    const acc = await (await fetch(proxy.base + '/admin/api/account', { headers: auth })).json();
     assert.equal(acc.loggedIn, true);
     assert.equal(acc.keyName, 'cli');
-    const unlink = await fetch(proxy.base + '/admin/api/account', { method: 'DELETE', headers: { cookie, Origin: proxy.base } });
+    const unlink = await fetch(proxy.base + '/admin/api/account', { method: 'DELETE', headers: { ...auth, Origin: proxy.base } });
     assert.equal(unlink.status, 200);
     assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf-8')).apiKey, '');
-    const acc2 = await (await fetch(proxy.base + '/admin/api/account', { headers: { cookie } })).json();
+    const acc2 = await (await fetch(proxy.base + '/admin/api/account', { headers: auth })).json();
     assert.equal(acc2.loggedIn, false);
     // 解绑后无密钥请求恢复 401
     const chat2 = await proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false });
@@ -336,44 +341,47 @@ test('Command Code 账号登录：浏览器回调流程（start → callback →
   } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Command Code 账号登录：手动粘贴 API 密钥（whoami 校验、拒绝无效密钥、限速、跨站拒绝）', async () => {
+test('Command Code 账号绑定：手动粘贴 API 密钥（需登录控制台；whoami 校验、拒绝无效密钥、跨站拒绝）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ccp-account2-'));
   writeFileSync(join(dir, 'config.json'), JSON.stringify({}));
   const mock = await startWhoamiUpstream();
   const { startProxy } = await import('./helpers.mjs');
   const proxy = await startProxy({ upstreamPort: mock.port, cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN } });
+  const auth = { Authorization: 'Bearer ' + TOKEN };
   try {
     const post = (body, headers = {}) => fetch(proxy.base + '/admin/api/account/token', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: proxy.base, ...headers }, body: JSON.stringify(body) });
+    // 未登录控制台 → 401
+    assert.equal((await post({ apiKey: 'user_goodkey123456' }, { Authorization: '' })).status, 401);
     // 跨站被拒
-    const cross = await post({ apiKey: 'user_goodkey123456' }, { Origin: 'https://evil.example' });
+    const cross = await post({ apiKey: 'user_goodkey123456' }, { ...auth, Origin: 'https://evil.example' });
     assert.equal(cross.status, 403);
     // 格式错误
-    const badfmt = await post({ apiKey: 'sk-not-a-user-key' });
+    const badfmt = await post({ apiKey: 'sk-not-a-user-key' }, auth);
     assert.equal(badfmt.status, 400);
     // 无效密钥（mock 401）
-    const bad = await post({ apiKey: 'user_wrongkey000000' });
+    const bad = await post({ apiKey: 'user_wrongkey000000' }, auth);
     assert.equal(bad.status, 401);
     assert.ok(!(await bad.text()).includes('user_wrongkey000000'));
     // 有效密钥
-    const ok = await post({ apiKey: '  user_goodkey123456  ' });
+    const ok = await post({ apiKey: '  user_goodkey123456  ' }, auth);
     assert.equal(ok.status, 200);
     const okj = await ok.json();
     assert.equal(okj.ok, true);
     assert.equal(okj.user.userName, 'alice');
-    const cookie = (ok.headers.get('set-cookie') || '').split(';')[0];
-    assert.ok(cookie.startsWith('ccp_session='));
+    assert.equal(ok.headers.get('set-cookie'), null, '绑定 API 密钥不应签发控制台会话 Cookie');
     assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf-8')).apiKey, 'user_goodkey123456');
-    // 登录成功后带 Cookie 访问管理面
-    const ov = await fetch(proxy.base + '/admin/api/overview', { headers: { cookie } });
+    // overview 反映账号状态
+    const ov = await fetch(proxy.base + '/admin/api/overview', { headers: auth });
     assert.equal(ov.status, 200);
     assert.equal((await ov.json()).account.userName, 'alice');
   } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Command Code 账号登录：错误回调进入 error 状态；请求头密钥优先于 config.apiKey', async () => {
+test('Command Code 账号绑定：错误回调进入 error 状态；请求头密钥优先于 config.apiKey；未认证接口 401', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ccp-account3-'));
   writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiKey: 'user_configkey99999' }));
   const s = await setup({ cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN } });
+  const auth = { Authorization: 'Bearer ' + TOKEN };
   try {
     // 无请求头时回退 config.apiKey
     const r = await s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false });
@@ -390,24 +398,27 @@ test('Command Code 账号登录：错误回调进入 error 状态；请求头密
     assert.equal(ov.body.account.keyMask, 'user_con…99');
     assert.ok(!JSON.stringify(ov.body).includes('user_configkey99999'), 'overview 不回显完整密钥');
     // 浏览器授权被拒（error=access_denied）→ status=error，不保存密钥
-    const st = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: s.proxy.base } })).json();
+    const st = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: s.proxy.base } })).json();
     const cb = await s.proxy.get('/admin/api/account/callback?state=' + encodeURIComponent(st.state) + '&error=access_denied&error_description=denied');
     assert.equal(cb.status, 200);
-    const s1 = await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st.state))).json();
+    const s1 = await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st.state), { headers: auth })).json();
     assert.equal(s1.status, 'error');
     assert.ok(s1.error.length > 0);
     // 未知/过期 state
-    const s2 = await (await fetch(s.proxy.base + '/admin/api/account/status?state=nope')).json();
+    const s2 = await (await fetch(s.proxy.base + '/admin/api/account/status?state=nope', { headers: auth })).json();
     assert.equal(s2.status, 'expired');
     // 回调缺 apiKey → 400 且 status=error
-    const st2 = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: s.proxy.base } })).json();
+    const st2 = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: s.proxy.base } })).json();
     const cb2 = await s.proxy.get('/admin/api/account/callback?state=' + encodeURIComponent(st2.state) + '&userId=u&userName=alice&keyName=cli');
     assert.equal(cb2.status, 400);
-    assert.equal((await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st2.state))).json()).status, 'error');
+    assert.equal((await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st2.state), { headers: auth })).json()).status, 'error');
     // 跨站 start 被拒
-    const cross = await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: 'https://evil.example' } });
+    const cross = await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: 'https://evil.example' } });
     assert.equal(cross.status, 403);
-    // 未认证调用 /admin/api/account 仍 401
+    // 未认证调用账号绑定接口（回调除外）一律 401
     assert.equal((await fetch(s.proxy.base + '/admin/api/account')).status, 401);
+    assert.equal((await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: s.proxy.base } })).status, 401);
+    assert.equal((await fetch(s.proxy.base + '/admin/api/account/status?state=nope')).status, 401);
+    assert.equal((await fetch(s.proxy.base + '/admin/api/account/token', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: s.proxy.base }, body: JSON.stringify({ apiKey: 'user_goodkey123456' }) })).status, 401);
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });

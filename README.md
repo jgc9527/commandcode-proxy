@@ -2,7 +2,7 @@
 
 Command Code API 反代 + WebUI 控制台（v2）。兼容 OpenAI Chat Completions / Responses 与 Anthropic Messages；所有原反代能力（设备指纹、生命周期预请求、上游闪断重试、Web search、模型目录、流式翻译）全部保留，并新增：
 
-- **控制面 WebUI**（`/ui/`）：总览（数据流信号轨 + KPI + 实时请求）、请求、密钥与设备指纹、模型、日志、配置（热生效）、接入指南、登录
+- **控制面 WebUI**（`/ui/`）：总览（数据流信号轨 + KPI + 实时请求）、账号（Command Code 账号绑定）、请求、密钥与设备指纹、模型、日志、配置（热生效）、接入指南、登录
 - **管理面 API**（`/admin/api/*`）：单管理员令牌 + HttpOnly Cookie 会话，无 CORS 通配
 - **遥测**：请求环形缓冲（2000 条，仅元数据）、日志环（1000 行）、SSE `/admin/api/events`
 - **运行时配置**：改配置立即写回 `config.json` 并热生效（仅 host/port 需重启）
@@ -85,7 +85,7 @@ ccp-console/
 │  └─ src/{app.tsx,access.ts,services/admin.ts,hooks/useAdminEvents.ts,components/SignalRail.tsx,components/kit.tsx,pages/*}
 ├─ scripts/embed-ui.mjs      # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json + 原文件）
 ├─ scripts/build-bin.mjs     # go build 交叉编译 → dist-bin/ccp-console-*
-├─ test/                     # 原 173 个测试 + admin.test.mjs（9 个控制面测试），走 mock 上游
+├─ test/                     # 原 173 个测试 + admin.test.mjs（控制面测试），共 185 个，走 mock 上游
 ├─ config.json               # 运行时配置（首次启动写入 adminToken）
 └─ .github/workflows/build.yml
 ```
@@ -117,7 +117,7 @@ ccp-console/
 | `useProviderModels` / `modelRefreshIntervalMs` | `CC_USE_PROVIDER_MODELS` | `true` / `300000` | 模型目录 |
 | `cliVersion` / `cliVersionRefreshMs` / `cliVersionUrl` | `CC_VERSION` / `CC_VERSION_REFRESH_MS` / `CC_VERSION_URL` | `""` / 24h / npm | CLI 版本跟随 |
 | `adminToken` | `CC_ADMIN_TOKEN` | 首次自动生成 | 控制台管理令牌 |
-| `apiKey` | — | `""` | 通过控制台登录的 Command Code 账号密钥（请求未带 `Authorization`/`x-api-key` 时兜底；不在界面回显明文） |
+| `apiKey` | — | `""` | 在控制台「账号」页绑定的 Command Code 账号密钥（请求未带 `Authorization`/`x-api-key` 时兜底；不在界面回显明文） |
 
 环境变量永远优先于 config.json；被环境变量覆写的字段在 UI 里置灰只读。
 
@@ -125,10 +125,10 @@ ccp-console/
 
 - `POST /admin/api/session {token}` → 200 + `Set-Cookie: ccp_session=…; HttpOnly; SameSite=Strict`；错误 401「令牌不正确。」；按 IP 限速（10 次/分钟）
 - `GET/DELETE /admin/api/session`
-- `POST /admin/api/account/start` → `{state, authUrl}`：Command Code 账号登录（浏览器打开 `commandcode.ai/studio/auth/cli` 授权，回调到 `/admin/api/account/callback` 后写入 `config.json` 的 `apiKey` 并签发会话 Cookie）
-- `GET /admin/api/account/status?state=…` → `pending | ok | error | expired`（登录页轮询）
-- `POST /admin/api/account/token {apiKey}` → 用 `GET {apiBase}/v1/whoami` 校验后保存并登录（手动粘贴 API 密钥）
-- `GET/DELETE /admin/api/account` → 当前已登录的 Command Code 账号摘要（不含密钥）/ 解除绑定
+- `POST /admin/api/account/start` → `{state, authUrl}`（需登录）：生成一次性 state 与 Command Code 授权地址（浏览器打开 `commandcode.ai/studio/auth/cli`，回调到 `/admin/api/account/callback` 后校验 state 并写入 `config.json` 的 `apiKey`；回调不签发控制台会话）
+- `GET /admin/api/account/status?state=…`（需登录）→ `pending | ok | error | expired`（「账号」页轮询）
+- `POST /admin/api/account/token {apiKey}`（需登录）→ 用 `GET {apiBase}/v1/whoami` 校验后保存（手动粘贴 API 密钥）
+- `GET/DELETE /admin/api/account` → 当前已绑定的 Command Code 账号摘要（不含密钥）/ 解除绑定
 - `GET /admin/api/overview` · `GET /admin/api/events`（SSE：`metrics` 1s / `request` / `log`）
 - `GET /admin/api/requests[?protocol=&outcome=&model=&q=&limit=&before=]` · `GET /admin/api/requests/:id`
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
@@ -136,15 +136,18 @@ ccp-console/
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
-除 `POST /session` 与 `/admin/api/account/*`（登录页自身使用，写操作校验 `Origin` 同源并按 IP 限速）外全部要求认证；变更型请求校验 `Origin` 同源；不回显完整密钥/令牌/代理凭据。
+除 `POST /session` 与 `GET /admin/api/account/callback`（由 commandcode.ai 浏览器跳转触发，凭一次性 state 校验）外全部要求认证；变更型请求校验 `Origin` 同源；不回显完整密钥/令牌/代理凭据。
 
-## 登录方式（`/ui/` 登录页）
+## 登录与账号绑定
 
-登录页是 three.js 粒子舞台 + 卡片，提供三种登录方式（登录成功后卡片碎成粒子、散开并拼成目标页面）：
+**控制台登录页**（`/ui/`）是 three.js 粒子舞台 + 卡片，只接受**管理令牌**（`config.json` 的 `adminToken`，或环境变量 `CC_ADMIN_TOKEN`，首次启动自动生成）；登录成功后卡片碎成粒子、散开并拼成目标页面。
 
-1. **账号登录**（默认）：点击「使用 Command Code 账号登录」→ 新窗口打开 `commandcode.ai/studio/auth/cli`（与官方 CLI `cmd login` 同一授权入口）→ 登录并授权后浏览器跳回本服务回调 → 自动进入控制台。账号的 API 密钥保存到本机 `config.json` 的 `apiKey`，并作为未携带请求头密钥时的代理兜底。
-2. **API 密钥**：在 `commandcode.ai/studio` 创建 `user_` 开头的密钥后粘贴，经 `/v1/whoami` 校验后保存并登录。
-3. **管理令牌**：`config.json` 的 `adminToken`（或 `CC_ADMIN_TOKEN`），首次启动自动生成。
+**Command Code 账号绑定**在登录后的控制台侧边栏「账号」页（`/ui/account`）中，与控制台登录相互独立：
+
+1. **浏览器授权**：点击「使用 Command Code 账号登录」→ 新窗口打开 `commandcode.ai/studio/auth/cli`（与官方 CLI `cmd login` 同一授权入口）→ 授权后浏览器跳回本服务回调 → 自动返回并绑定。
+2. **粘贴 API 密钥**：在 `commandcode.ai/studio` 创建 `user_` 开头的密钥后粘贴，经 `/v1/whoami` 校验后保存。
+
+绑定后的账号密钥保存在本机 `config.json` 的 `apiKey`，仅在代理请求未携带 `Authorization` / `x-api-key` 时作为兜底（请求头里的密钥始终优先）；可随时在「账号」页解除绑定。
 
 ## 构建
 
@@ -152,7 +155,7 @@ ccp-console/
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（182 个测试，启动 Go 二进制 + loopback mock 上游）
+npm test             # node --test test/*.test.mjs（185 个测试，启动 Go 二进制 + loopback mock 上游）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```

@@ -109,7 +109,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401 && path !== '/admin/api/session' && !path.startsWith('/admin/api/account/')) {
+  if (res.status === 401 && path !== '/admin/api/session') {
     throw new ApiAuthError('未登录或会话已过期');
   }
   const text = await res.text();
@@ -129,7 +129,7 @@ export const api = {
   session: () => req<{ authenticated: boolean; version?: string }>('GET', '/admin/api/session'),
   login: (token: string) => req<{ ok: true }>('POST', '/admin/api/session', { token }),
   logout: () => req<{ ok: true }>('DELETE', '/admin/api/session'),
-  // Command Code 账号登录（登录页未认证时使用）
+  // Command Code 账号绑定（控制台内「账号」页使用，需已登录控制台）
   accountStart: () => req<AccountStartResult>('POST', '/admin/api/account/start', {}),
   accountStatus: (state: string) => req<AccountStatusResult>('GET', `/admin/api/account/status?state=${encodeURIComponent(state)}`),
   accountToken: (apiKey: string) => req<{ ok: true; user: { userId?: string; userName?: string; keyMask?: string } }>('POST', '/admin/api/account/token', { apiKey }),

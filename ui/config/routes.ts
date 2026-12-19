@@ -1,4 +1,4 @@
-// Umi 路由（ADP v6 声明式路由，按本项目裁剪：7 个业务页 + 登录 + 404）
+// Umi 路由（ADP v6 声明式路由，按本项目裁剪：8 个业务页 + 登录 + 404）
 export default [
   {
     path: '/user',
@@ -29,6 +29,13 @@ export default [
     icon: 'dashboard',
     access: 'canAdmin',
     component: './overview',
+  },
+  {
+    path: '/account',
+    name: 'account',
+    icon: 'user',
+    access: 'canAdmin',
+    component: './account',
   },
   {
     path: '/requests',

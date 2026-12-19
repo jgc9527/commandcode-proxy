@@ -780,8 +780,8 @@ func Update(patch map[string]any) UpdateResult {
 	return UpdateResult{OK: true, Applied: applied, Rejected: rejected, RestartRequired: restartRequired, FingerprintChanged: fpChanged}
 }
 
-// SetAPIKey 把 Command Code API 密钥写入 config.json 的 apiKey 并热生效（账号登录回调 / 手动登录 / 解绑共用）。
-// 该字段不走 Update 的环境变量拒绝逻辑：账号登录是本地操作，允许覆盖文件值；若 apiKey 由环境变量覆写则同样写文件（环境变量仍优先）。
+// SetAPIKey 把 Command Code API 密钥写入 config.json 的 apiKey 并热生效（账号绑定回调 / 手动绑定 / 解绑共用）。
+// 该字段不走 Update 的环境变量拒绝逻辑：账号绑定是本地操作，允许覆盖文件值；若 apiKey 由环境变量覆写则同样写文件（环境变量仍优先）。
 func SetAPIKey(key string) error {
 	mu.Lock()
 	defer mu.Unlock()

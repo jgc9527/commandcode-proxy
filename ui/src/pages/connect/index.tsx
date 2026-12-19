@@ -81,7 +81,7 @@ export default function ConnectPage() {
           <span>{base}/v1</span>
           <Button size="small" icon={<CopyOutlined />} onClick={() => copy(`${base}/v1`)}>复制</Button>
         </div>
-        <div style={{ marginTop: 12, fontSize: 12, color: token.colorTextTertiary }}>API 密钥即你的 Command Code 密钥（以 <span style={{ fontFamily: 'monospace' }}>user_</span> 开头），随请求通过 <span style={{ fontFamily: 'monospace' }}>Authorization: Bearer</span> 或 <span style={{ fontFamily: 'monospace' }}>x-api-key</span> 传递。通过控制台登录的账号密钥保存在本机 <span style={{ fontFamily: 'monospace' }}>config.json</span>，仅在请求未携带密钥时作为兜底。</div>
+        <div style={{ marginTop: 12, fontSize: 12, color: token.colorTextTertiary }}>API 密钥即你的 Command Code 密钥（以 <span style={{ fontFamily: 'monospace' }}>user_</span> 开头），随请求通过 <span style={{ fontFamily: 'monospace' }}>Authorization: Bearer</span> 或 <span style={{ fontFamily: 'monospace' }}>x-api-key</span> 传递。通过控制台「账号」页绑定的账号密钥保存在本机 <span style={{ fontFamily: 'monospace' }}>config.json</span>，仅在请求未携带密钥时作为兜底。</div>
       </Card>
 
       <Card variant="borderless" styles={{ body: { padding: '20px 24px' } }}>

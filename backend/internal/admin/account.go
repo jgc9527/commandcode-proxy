@@ -1,13 +1,16 @@
-// account.go：Command Code 账号登录（浏览器授权回调 + 粘贴 API 密钥）。
+// account.go：Command Code 账号绑定（浏览器授权回调 + 粘贴 API 密钥）。
+//
+// 账号绑定是控制台内的功能（侧边栏「账号」页），不参与控制台登录：
+// 控制台登录只认管理令牌（/admin/api/session），这些接口除回调外都要求已登录控制台。
 //
 // 浏览器流程对齐官方 CLI `cmd login`（command-code@1.100.1）：
-//   1. 控制台发起 POST /admin/api/account/start，生成一次性 state；
-//   2. 浏览器打开 https://commandcode.ai/studio/auth/cli?callback=<本服务回调>&state=<state>&mode=redirect，
+//   1. 「账号」页发起 POST /admin/api/account/start，生成一次性 state；
+//   2. 弹窗打开 https://commandcode.ai/studio/auth/cli?callback=<本服务回调>&state=<state>&mode=redirect，
 //      用户在 commandcode.ai 登录后，官方页面 302 回 <callback>?apiKey=user_…&state=…&userId=…&userName=…&keyName=…；
-//   3. 回调校验 state，把 API 密钥写入 config.json 的 apiKey（与官方 CLI 的 ~/.commandcode/auth.json 对应），
-//      同时签发控制台会话 Cookie；控制台登录页轮询 /admin/api/account/status 感知完成后播放粒子过渡。
+//   3. 回调校验 state，把 API 密钥写入 config.json 的 apiKey（与官方 CLI 的 ~/.commandcode/auth.json 对应）；
+//      「账号」页轮询 /admin/api/account/status 感知完成后刷新账号状态。
 //
-// 手动流程：POST /admin/api/account/token {apiKey} —— 先用 GET {apiBase}/v1/whoami 校验密钥，再保存并签发会话。
+// 手动流程：POST /admin/api/account/token {apiKey} —— 先用 GET {apiBase}/v1/whoami 校验密钥，再保存。
 // 任何响应、日志都不回显完整 API 密钥。
 package admin
 
@@ -317,7 +320,7 @@ func clearAccountFailures(ip string) {
 	accountAttemptsMu.Unlock()
 }
 
-// handleAccountStart POST /admin/api/account/start（无需认证）：生成 state 与官方登录地址。
+// handleAccountStart POST /admin/api/account/start（需认证）：生成 state 与官方登录地址。
 func handleAccountStart(w http.ResponseWriter, r *http.Request) {
 	if !SameOrigin(r) {
 		httpx.SendJSON(w, 403, map[string]any{"error": "跨站请求被拒绝"})
@@ -334,7 +337,7 @@ func handleAccountStart(w http.ResponseWriter, r *http.Request) {
 	httpx.SendJSON(w, 200, map[string]any{"state": state, "authUrl": authURL, "expiresInMs": accountStateTTLMs})
 }
 
-// handleAccountStatus GET /admin/api/account/status?state=…（无需认证）：控制台登录页轮询结果。
+// handleAccountStatus GET /admin/api/account/status?state=…（需认证）：「账号」页轮询结果。
 func handleAccountStatus(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	now := time.Now().UnixMilli()
@@ -387,7 +390,7 @@ a{display:inline-block;color:#1677ff;font-size:13px;text-decoration:none}a:hover
 <div class="badge ` + cls + `">` + icon + `</div>
 <h1>` + html.EscapeString(title) + `</h1>
 <p>` + html.EscapeString(message) + `</p>
-<a href="/ui/overview">返回控制台</a>
+<a href="/ui/account">返回控制台</a>
 <div class="hint">CCP 控制台</div>
 </main>
 <script>
@@ -402,7 +405,7 @@ a{display:inline-block;color:#1677ff;font-size:13px;text-decoration:none}a:hover
         return;
       }
     } catch (e) {}
-    setTimeout(function () { window.location.replace('/ui/overview'); }, 900);
+    setTimeout(function () { window.location.replace('/ui/account'); }, 900);
   }
 })();
 </script>
@@ -424,7 +427,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 	p := accountPending[state]
 	accountMu.Unlock()
 	if state == "" || p == nil {
-		renderAccountPage(w, 400, "登录请求已失效", "请返回控制台，重新发起 Command Code 账号登录。", false, "")
+		renderAccountPage(w, 400, "登录请求已失效", "请返回控制台「账号」页，重新发起 Command Code 账号绑定。", false, "")
 		return
 	}
 	if errCode := q.Get("error"); errCode != "" {
@@ -486,17 +489,15 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 	p.status = "ok"
 	p.profile = profile
 	accountMu.Unlock()
-	sid := CreateSession()
-	w.Header().Set("Set-Cookie", SessionCookie(sid))
-	logging.Log("info", "Command Code account login", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "browser"})
+	logging.Log("info", "Command Code account linked", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "browser"})
 	who := "Command Code 账号"
 	if userName != "" {
 		who = "Command Code 账号 " + userName
 	}
-	renderAccountPage(w, 200, "登录成功", "已登录 "+who+"，正在返回控制台…", true, state)
+	renderAccountPage(w, 200, "账号已绑定", "已绑定 "+who+"，可以关闭此窗口返回控制台。", true, state)
 }
 
-// handleAccountToken POST /admin/api/account/token {apiKey}（无需认证）：粘贴 API 密钥登录。
+// handleAccountToken POST /admin/api/account/token {apiKey}（需认证）：粘贴 API 密钥绑定账号。
 func handleAccountToken(w http.ResponseWriter, r *http.Request) {
 	if !SameOrigin(r) {
 		httpx.SendJSON(w, 403, map[string]any{"error": "跨站请求被拒绝"})
@@ -524,7 +525,7 @@ func handleAccountToken(w http.ResponseWriter, r *http.Request) {
 	user, err := whoamiLookup(key)
 	if errors.Is(err, errWhoamiInvalid) {
 		recordAccountFailure(ip)
-		logging.Log("warn", "Command Code account login failed", map[string]any{"ip": ip, "source": "manual"})
+		logging.Log("warn", "Command Code account link failed", map[string]any{"ip": ip, "source": "manual"})
 		httpx.SendJSON(w, 401, map[string]any{"error": "API 密钥无效或已失效。"})
 		return
 	}
@@ -543,9 +544,7 @@ func handleAccountToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccountProfile(key, profile)
-	sid := CreateSession()
-	w.Header().Set("Set-Cookie", SessionCookie(sid))
-	logging.Log("info", "Command Code account login", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "manual"})
+	logging.Log("info", "Command Code account linked", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "manual"})
 	httpx.SendJSON(w, 200, map[string]any{"ok": true, "user": map[string]any{"userId": profile.UserID, "userName": profile.UserName, "keyMask": profile.KeyMask}})
 }
 

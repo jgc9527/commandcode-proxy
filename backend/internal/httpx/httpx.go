@@ -160,7 +160,7 @@ func GetAPIKey(h http.Header) string {
 }
 
 // GetAPIKeyOrConfig 优先取请求头里的 key；没有时回退到 config.json 的 apiKey
-// （通过控制台「Command Code 账号登录」或手动粘贴密钥保存的那把）。
+// （通过控制台「账号」页绑定 Command Code 账号或手动粘贴密钥保存的那把）。
 func GetAPIKeyOrConfig(h http.Header) string {
 	if k := GetAPIKey(h); k != "" {
 		return k

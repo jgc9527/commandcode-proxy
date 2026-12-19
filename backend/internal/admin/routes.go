@@ -174,21 +174,9 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		return
 	}
 
-	// ── Command Code 账号登录（无需控制台认证：登录页自身使用） ──
-	if path == "/admin/api/account/start" && method == "POST" {
-		handleAccountStart(w, r)
-		return
-	}
-	if path == "/admin/api/account/status" && method == "GET" {
-		handleAccountStatus(w, r)
-		return
-	}
+	// ── Command Code 账号回调（无需控制台认证：由 commandcode.ai 浏览器跳转触发，凭一次性 state 校验） ──
 	if path == "/admin/api/account/callback" && method == "GET" {
 		handleAccountCallback(w, r)
-		return
-	}
-	if path == "/admin/api/account/token" && method == "POST" {
-		handleAccountToken(w, r)
 		return
 	}
 
@@ -208,6 +196,12 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		httpx.SendJSON(w, 200, AccountSummary())
 	case path == "/admin/api/account" && method == "DELETE":
 		handleAccountUnlink(w, r)
+	case path == "/admin/api/account/start" && method == "POST":
+		handleAccountStart(w, r)
+	case path == "/admin/api/account/status" && method == "GET":
+		handleAccountStatus(w, r)
+	case path == "/admin/api/account/token" && method == "POST":
+		handleAccountToken(w, r)
 	case path == "/admin/api/overview" && method == "GET":
 		httpx.SendJSON(w, 200, OverviewPayload())
 	case path == "/admin/api/events" && method == "GET":
