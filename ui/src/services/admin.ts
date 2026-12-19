@@ -1,0 +1,170 @@
+/**
+ * 管理面 API 客户端（/admin/api/*）。会话走 HttpOnly Cookie，credentials 默认 same-origin。
+ */
+export type Protocol = 'chat' | 'responses' | 'messages';
+export type Outcome = 'ok' | 'retry_recovered' | 'error' | 'rate_limited' | 'upstream_error' | 'aborted' | 'timeout' | 'zero_output' | 'incomplete';
+
+export interface RequestRecord {
+  id: string;
+  ts: number;
+  endTs: number;
+  protocol: Protocol;
+  model: string;
+  stream: boolean;
+  status: number;
+  outcome: Outcome;
+  errorType: string | null;
+  latencyMs: number;
+  ttftMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  retries: number;
+  keyId: string | null;
+  bytesIn: number;
+  bytesOut: number;
+}
+
+export interface Overview {
+  ts: number;
+  version: string;
+  uptimeMs: number;
+  rssMB: number;
+  inflight: number;
+  maxInflight: number;
+  rps: number;
+  rpm: number;
+  req1m: number;
+  errorRate1m: number;
+  p50Ms: number | null;
+  spark: { chat: number[]; responses: number[]; messages: number[] };
+  retry: { rewinds: number; recovered: number };
+  consecutiveTimeouts: number;
+  upstream: {
+    base: string; host: string; version: string; versionSource: string | null;
+    versionCheckedAt: number | null; versionError: string | null; ok: boolean; proxy: string;
+  };
+  models: { count: number; version: string | null; source: string; fetchedAt: number | null; refreshIntervalMs: number };
+  requests: number;
+  keys: number;
+  webSearch: boolean;
+  zdr: boolean;
+  logLevel: string;
+}
+
+export interface LogEntry { seq: number; ts: string; level: string; msg: string; data?: unknown }
+
+export interface KeyState {
+  keyMask: string; keyHash: string; thumbmark: string; thumbmarkFull: string;
+  components: Record<string, unknown>; initialized: boolean; nextInitAt: number | null;
+  lastSeen: number | null; nextInitInMs: number | null;
+}
+
+export interface ConfigSnapshot {
+  values: Record<string, unknown>;
+  sources: Record<string, 'file' | 'env' | 'default'>;
+  envCovered: string[];
+  restartRequired: string[];
+  parseError: string | null;
+  configFile: string;
+  adminTokenSet: boolean;
+  adminTokenSource: string;
+}
+
+export interface ConfigUpdateResult {
+  ok: boolean; applied: Record<string, unknown>; rejected: Record<string, string>;
+  restartRequired: string[]; fingerprintChanged: boolean;
+}
+
+export interface ModelsPayload {
+  source: 'provider' | 'builtin' | 'cache';
+  version: string | null; fetchedAt: number | null; refreshIntervalMs: number;
+  useProviderModels: boolean; error: string | null;
+  models: { id: string; name: string }[];
+}
+
+async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && path !== '/admin/api/session') {
+    throw new ApiAuthError('未登录或会话已过期');
+  }
+  const text = await res.text();
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = text; }
+  if (!res.ok) {
+    const msg = (json && (json.error?.message || json.error)) || `HTTP ${res.status}`;
+    throw new ApiError(typeof msg === 'string' ? msg : JSON.stringify(msg), res.status);
+  }
+  return json as T;
+}
+
+export class ApiError extends Error { status: number; constructor(message: string, status: number) { super(message); this.status = status; } }
+export class ApiAuthError extends ApiError { constructor(message: string) { super(message, 401); } }
+
+export const api = {
+  session: () => req<{ authenticated: boolean; version?: string }>('GET', '/admin/api/session'),
+  login: (token: string) => req<{ ok: true }>('POST', '/admin/api/session', { token }),
+  logout: () => req<{ ok: true }>('DELETE', '/admin/api/session'),
+  overview: () => req<Overview>('GET', '/admin/api/overview'),
+  requests: (q: { protocol?: string; outcome?: string; model?: string; q?: string; limit?: number; before?: string } = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== '' && v !== 'all') p.set(k, String(v));
+    return req<{ items: RequestRecord[] }>('GET', '/admin/api/requests' + (p.toString() ? '?' + p : ''));
+  },
+  request: (id: string) => req<RequestRecord>('GET', `/admin/api/requests/${id}`),
+  keys: () => req<{ items: KeyState[]; maxInflight: number }>('GET', '/admin/api/keys'),
+  resetKey: (hash: string) => req<{ ok: true }>('DELETE', `/admin/api/keys/${hash}`),
+  models: () => req<ModelsPayload>('GET', '/admin/api/models'),
+  refreshModels: () => req<{ ok: boolean; error: string | null; source: string; version: string | null; fetchedAt: number | null; count: number }>('POST', '/admin/api/models/refresh'),
+  config: () => req<ConfigSnapshot>('GET', '/admin/api/config'),
+  saveConfig: (patch: Record<string, unknown>) => req<ConfigUpdateResult>('PUT', '/admin/api/config', patch),
+  logs: (q: { level?: string; limit?: number; before?: number } = {}) => {
+    const p = new URLSearchParams();
+    if (q.level && q.level !== 'all') p.set('level', q.level);
+    if (q.limit) p.set('limit', String(q.limit));
+    if (q.before) p.set('before', String(q.before));
+    return req<{ items: LogEntry[]; seq: number; cap: number; level: string }>('GET', '/admin/api/logs' + (p.toString() ? '?' + p : ''));
+  },
+  logsDownloadUrl: (level = 'all') => `/admin/api/logs/download?level=${encodeURIComponent(level)}`,
+};
+
+/** SSE 事件流：断线指数退避重连。返回关闭函数。 */
+export function openEvents(handlers: {
+  onMetrics?: (m: Overview) => void;
+  onRequest?: (r: RequestRecord) => void;
+  onLog?: (l: LogEntry) => void;
+  onOpen?: () => void;
+  onError?: () => void;
+}): () => void {
+  let es: EventSource | null = null;
+  let closed = false;
+  let retry = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const connect = () => {
+    if (closed) return;
+    es = new EventSource('/admin/api/events', { withCredentials: true });
+    es.addEventListener('metrics', (e) => { try { handlers.onMetrics?.(JSON.parse((e as MessageEvent).data)); } catch { /* ignore */ } });
+    es.addEventListener('request', (e) => { try { handlers.onRequest?.(JSON.parse((e as MessageEvent).data)); } catch { /* ignore */ } });
+    es.addEventListener('log', (e) => { try { handlers.onLog?.(JSON.parse((e as MessageEvent).data)); } catch { /* ignore */ } });
+    es.onopen = () => { retry = 0; handlers.onOpen?.(); };
+    es.onerror = () => {
+      handlers.onError?.();
+      try { es?.close(); } catch { /* ignore */ }
+      es = null;
+      if (closed) return;
+      const delay = Math.min(15000, 500 * Math.pow(2, retry++));
+      timer = setTimeout(connect, delay);
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+    try { es?.close(); } catch { /* ignore */ }
+  };
+}

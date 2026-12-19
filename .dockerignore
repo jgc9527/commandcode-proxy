@@ -1,9 +1,9 @@
-node_modules/
-.git/
+node_modules
+ui/node_modules
+ui/dist
+web/dist
+dist-bin
+.git
+test
+.e2e
 *.log
-.commandcode/
-.opencode/
-.omo/
-temp/
-README*.md
-AGENTS.md

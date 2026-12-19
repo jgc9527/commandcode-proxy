@@ -1,17 +1,22 @@
 {
-  "name": "commandcode-proxy",
-  "version": "1.0.0",
+  "name": "ccp-console",
+  "version": "2.0.0",
+  "private": true,
   "type": "module",
-  "description": "Command Code → OpenAI 兼容代理",
+  "description": "Command Code Proxy · CCP 控制台 —— OpenAI/Anthropic/Responses 兼容反代 + 控制面 WebUI",
   "license": "MIT",
   "main": "proxy.mjs",
+  "bin": {
+    "ccp-console": "proxy.mjs"
+  },
   "scripts": {
     "start": "node proxy.mjs",
     "dev": "node --watch proxy.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:bun": "bun test",
-    "docker:build": "docker build -t commandcode-proxy:latest .",
-    "docker:build:multi": "docker buildx build --platform linux/amd64,linux/arm64 -t commandcode-proxy:latest ."
+    "build:ui": "npm --prefix ui ci && npm --prefix ui run build",
+    "embed": "node scripts/embed-ui.mjs",
+    "build:bin": "node scripts/build-bin.mjs",
+    "build": "npm run build:ui && npm run embed"
   },
   "engines": {
     "node": ">=18.0.0"

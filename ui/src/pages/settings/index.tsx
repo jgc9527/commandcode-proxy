@@ -1,0 +1,178 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Card, Input, InputNumber, Modal, Select, Switch, Tabs, Tag, message, theme } from 'antd';
+import { EyeInvisibleOutlined, EyeTwoTone, ThunderboltOutlined } from '@ant-design/icons';
+import { api, type ConfigSnapshot } from '@/services/admin';
+
+type FieldDef = {
+  key: string; label: string; desc: string; tab: string;
+  kind: 'string' | 'int' | 'number' | 'bool' | 'enum';
+  unit?: string; options?: string[];
+  secret?: boolean; hint?: string; wide?: boolean;
+};
+const F: FieldDef[] = [
+  { key: 'port', label: '监听端口', desc: '由环境变量覆写，界面只读。', tab: 'basic', kind: 'int', hint: 'env' },
+  { key: 'host', label: '监听地址', desc: '对外监听地址；只在本机使用时建议改为 127.0.0.1。', tab: 'basic', kind: 'string', hint: 'restart' },
+  { key: 'adminToken', label: '管理令牌', desc: '登录控制台用的令牌；至少 8 个字符。修改后当前会话立即失效。', tab: 'basic', kind: 'string', secret: true },
+  { key: 'apiBase', label: '上游地址', desc: 'Command Code API 基址；生成、指纹登记、目录拉取都发往这里。', tab: 'upstream', kind: 'string', wide: true },
+  { key: 'upstreamProxy', label: '上游 HTTP 代理', desc: '仅作用于发往 Command Code 的请求；仅支持 http:// CONNECT 代理。', tab: 'upstream', kind: 'string', wide: true },
+  { key: 'zdr', label: 'ZDR 路由', desc: '为请求附加 x-cmd-zdr: 1，请求 ZDR-only 路由。', tab: 'upstream', kind: 'bool' },
+  { key: 'cliMode', label: '信封模式', desc: 'CC 请求信封的 mode 字段。', tab: 'behavior', kind: 'enum', options: ['agent', 'learning', 'custom-agent', 'custom-agent-create', 'title-gen', 'tool-desc', 'compact', 'vision'] },
+  { key: 'cliSessionMode', label: '会话模式', desc: 'lifecycle 事件元数据里的 mode。', tab: 'behavior', kind: 'enum', options: ['interactive', 'non-interactive'] },
+  { key: 'emptySystemPlaceholder', label: '空 system 占位', desc: '无 system prompt 时发送空格占位，阻止上游注入约 7.5K token 默认提示词。', tab: 'behavior', kind: 'bool' },
+  { key: 'webSearch', label: '服务端网页搜索', desc: '由本代理调用 /v1/web-search 执行 Anthropic 的 web_search_20250305 工具。', tab: 'behavior', kind: 'bool' },
+  { key: 'webSearchTimeoutMs', label: '搜索超时', desc: '单次 /v1/web-search 调用的超时。', tab: 'behavior', kind: 'int', unit: 'ms' },
+  { key: 'maxBodyMb', label: '请求体上限', desc: '超过返回 413；单请求内存峰值约为体积的 5–7 倍。', tab: 'limits', kind: 'int', unit: 'MB' },
+  { key: 'maxInflight', label: '在途上限', desc: '超过返回 503 + Retry-After: 5；/health 与 / 除外；0 = 不限。', tab: 'limits', kind: 'int', unit: '个' },
+  { key: 'streamIdleMs', label: '流式空闲超时', desc: '仅计等待上游数据的时长，收到数据即重置。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'nonstreamIdleMs', label: '非流式空闲超时', desc: '非流式请求等待上游完成的上限。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'upstreamRetryMax', label: '上游重试次数', desc: '仅在尚未向下游写出任何字节时重试；0 = 关闭。', tab: 'limits', kind: 'int', unit: '次' },
+  { key: 'upstreamRetryBaseMs', label: '重试退避基数', desc: '实际退避 = 基数 × 尝试序号。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'clientDrainTimeoutMs', label: '客户端背压超时', desc: '客户端既不读也不断开超过此时长即断开；0 = 关闭。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'maxToolImageMb', label: '工具截图预算', desc: '单请求内工具结果图片的总预算，超出时保留最新；0 = 关闭。', tab: 'limits', kind: 'number', unit: 'MB' },
+  { key: 'keepaliveTimeoutMs', label: 'Keep-Alive 超时', desc: '须大于反向代理侧的 keepalive_timeout。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'fingerprintSalt', label: '指纹盐', desc: '更改后全部密钥将重新派生设备指纹（每把密钥仍是独立设备）。', tab: 'device', kind: 'string', secret: true, wide: true },
+  { key: 'deviceProjectDir', label: '伪造项目目录', desc: '与 x-project-slug 同源；留空使用内置值。', tab: 'device', kind: 'string', wide: true },
+  { key: 'useProviderModels', label: '动态模型列表', desc: '从 Provider API 拉取目录；关闭或失败时使用内置列表。', tab: 'models', kind: 'bool' },
+  { key: 'modelRefreshIntervalMs', label: '刷新间隔', desc: '目录缓存有效期。', tab: 'models', kind: 'int', unit: 'ms' },
+  { key: 'logLevel', label: '日志级别', desc: '低于该级别的日志不进入环形缓冲，也不写入 logFile。', tab: 'log', kind: 'enum', options: ['debug', 'info', 'warn', 'error'] },
+  { key: 'logFile', label: '日志文件', desc: '同步追加写入，高负载下建议留空并收集 stdout。', tab: 'log', kind: 'string', wide: true },
+];
+const TABS = [
+  { key: 'basic', label: '基础' }, { key: 'upstream', label: '上游' }, { key: 'behavior', label: '请求行为' },
+  { key: 'limits', label: '限额与超时' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' },
+];
+
+export default function SettingsPage() {
+  const { token } = theme.useToken();
+  const [snap, setSnap] = useState<ConfigSnapshot | null>(null);
+  const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [tab, setTab] = useState('basic');
+  const [saving, setSaving] = useState(false);
+  const [msg, ctx] = message.useMessage();
+
+  const load = useCallback(async () => {
+    try { const s = await api.config(); setSnap(s); setDraft({ ...s.values }); } catch (e: any) { msg.error(e.message); }
+  }, [msg]);
+  useEffect(() => { load(); }, [load]);
+
+  const isLocked = (f: FieldDef) => f.hint === 'env' || snap?.sources[f.key] === 'env';
+  const dirtyKeys = useMemo(() => {
+    if (!snap) return [] as string[];
+    return F.filter((f) => {
+      if (isLocked(f)) return false;
+      const a = draft[f.key], b = snap.values[f.key];
+      if (f.secret) return typeof a === 'string' && a !== '' && a !== b && !String(a).startsWith('••');
+      return a !== b;
+    }).map((f) => f.key);
+  }, [draft, snap]);
+  const dirtyByTab = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of F) if (dirtyKeys.includes(f.key)) s.add(f.tab);
+    return s;
+  }, [dirtyKeys]);
+
+  const reset = () => { if (snap) setDraft({ ...snap.values }); };
+  const save = async () => {
+    if (!snap) return;
+    const patch: Record<string, unknown> = {};
+    for (const k of dirtyKeys) patch[k] = draft[k];
+    if (!Object.keys(patch).length) return;
+    const doSave = async () => {
+      setSaving(true);
+      try {
+        const r = await api.saveConfig(patch);
+        if (r.ok) {
+          const bits = [`已保存并生效 ${Object.keys(r.applied).length} 项`];
+          if (r.restartRequired.length) bits.push(`需重启：${r.restartRequired.join('、')}`);
+          if (r.fingerprintChanged) bits.push('指纹盐/项目目录已变更，设备指纹将重新派生');
+          msg.success(bits.join('；'));
+          if (r.rejected && Object.keys(r.rejected).length) msg.warning(`拒绝：${Object.entries(r.rejected).map(([k, v]) => `${k}（${v}）`).join('、')}`);
+          await load();
+        } else {
+          msg.error(`未保存：${Object.entries(r.rejected).map(([k, v]) => `${k}（${v}）`).join('、')}`);
+        }
+      } catch (e: any) { msg.error(e.message || '保存失败'); } finally { setSaving(false); }
+    };
+    if (dirtyKeys.includes('fingerprintSalt') || dirtyKeys.includes('deviceProjectDir')) {
+      Modal.confirm({
+        title: '修改设备指纹设置？',
+        content: '保存后全部密钥将重新派生设备指纹：现有密钥的设备身份会变化。确定继续？',
+        okText: '保存并生效', cancelText: '取消', onOk: doSave,
+      });
+    } else doSave();
+  };
+
+  const randomSalt = () => {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    setDraft((d) => ({ ...d, fingerprintSalt: hex }));
+    setTab('device');
+  };
+
+  const renderField = (f: FieldDef) => {
+    const locked = isLocked(f);
+    const val = draft[f.key];
+    const dirty = dirtyKeys.includes(f.key);
+    const set = (v: unknown) => setDraft((d) => ({ ...d, [f.key]: v }));
+    const isSalt = f.key === 'fingerprintSalt';
+    const isSaltMasked = isSalt && typeof val === 'string' && val.startsWith('••');
+    let ctl: React.ReactNode;
+    if (f.kind === 'bool') ctl = <Switch checked={!!val} disabled={locked} onChange={(c) => set(c)} />;
+    else if (f.kind === 'enum') ctl = <Select value={val as string} disabled={locked} options={(f.options || []).map((o) => ({ label: o, value: o }))} onChange={(v) => set(v)} style={{ width: 280 }} />;
+    else if (f.kind === 'int' || f.kind === 'number') ctl = <InputNumber value={val as number} disabled={locked} onChange={(v) => set(v)} style={{ width: 180 }} />;
+    else if (f.secret) {
+      if (isSalt) {
+        ctl = (
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Input.Password value={isSaltMasked ? String(val) : String(val ?? '')} disabled={locked} onChange={(e) => set(e.target.value)} style={{ width: 360 }} placeholder="留空或已设置（••••）时可点「随机生成」" iconRender={(vis) => (vis ? <EyeTwoTone /> : <EyeInvisibleOutlined />)} />
+            <Button icon={<ThunderboltOutlined />} onClick={randomSalt} disabled={locked}>随机生成</Button>
+          </div>
+        );
+      } else {
+        ctl = <Input.Password value={String(val ?? '')} disabled={locked} onChange={(e) => set(e.target.value)} style={{ width: 360 }} placeholder="留空 = 不修改" autoComplete="new-password" />;
+      }
+    } else ctl = <Input value={String(val ?? '')} disabled={locked} onChange={(e) => set(e.target.value)} style={{ width: f.wide ? 360 : 280 }} />;
+    return (
+      <div key={f.key} style={{ display: 'grid', gridTemplateColumns: '260px minmax(0,1fr)', gap: 24, padding: '14px 0', borderBottom: '1px solid rgba(5,5,5,.06)' }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 14 }}>
+            {f.label} <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'rgba(0,0,0,.45)' }}>{f.key}</span>
+            {locked && <Tag color="default" style={{ marginInlineEnd: 0 }}>环境变量</Tag>}
+            {f.hint === 'restart' && <Tag color="orange" style={{ marginInlineEnd: 0 }}>需重启</Tag>}
+          </div>
+          <div style={{ fontSize: 12, color: 'rgba(0,0,0,.45)', marginTop: 2, lineHeight: '18px' }}>{locked ? `${f.desc}（由环境变量 ${envNameOf(f.key)} 覆写，界面只读）` : f.desc}</div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minHeight: 32 }}>
+          <span style={{ borderColor: dirty ? '#1677ff' : undefined, borderRadius: 6 }}>{ctl}</span>
+          {f.unit && <span style={{ fontFamily: 'monospace', fontSize: 12, color: 'rgba(0,0,0,.45)' }}>{f.unit}</span>}
+          {dirty && <span style={{ color: '#1677ff', fontSize: 12 }}>未保存（原 {f.secret ? '••' : String(snap?.values[f.key] ?? '∅')}）</span>}
+        </div>
+      </div>
+    );
+  };
+
+  if (!snap) return <Card variant="borderless" loading styles={{ body: { padding: 24 } }} />;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {ctx}
+      <Alert type="info" showIcon title={<span>保存后立即写入 <span style={{ fontFamily: 'monospace' }}>config.json</span> 并热生效；带「需重启」标记的字段在下次启动时生效，带「环境变量」标记的字段由环境变量覆写、界面只读。修改指纹盐或伪造项目目录会使全部密钥重新派生设备指纹。</span>} />
+      <Tabs activeKey={tab} onChange={setTab} items={TABS.map((t) => ({ key: t.key, label: <span>{t.label}{dirtyByTab.has(t.key) && <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#1677ff', marginLeft: 6, verticalAlign: 'middle' }} />}</span> }))} />
+      <Card variant="borderless" styles={{ body: { padding: '6px 24px 2px' } }}>
+        {F.filter((f) => f.tab === tab).map(renderField)}
+      </Card>
+      {dirtyKeys.length > 0 && (
+        <div style={{ position: 'sticky', bottom: 0, background: token.colorBgContainer, borderTop: `1px solid ${token.colorSplit}`, padding: '12px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', margin: '0 -24px -24px', borderRadius: 8 }}>
+          <span style={{ fontSize: 13, color: 'rgba(0,0,0,.65)' }}><span style={{ color: '#1677ff' }}>●</span> <b style={{ color: '#1677ff', fontWeight: 500 }}>{dirtyKeys.length} 项未保存</b>：{dirtyKeys.map((k) => `${F.find((f) => f.key === k)?.label}`).join(' · ')}</span>
+          <span style={{ display: 'flex', gap: 8 }}><Button onClick={reset}>放弃更改</Button><Button type="primary" loading={saving} onClick={save}>保存并生效</Button></span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function envNameOf(key: string): string {
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
+  return m[key] || key;
+}

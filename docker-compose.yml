@@ -7,6 +7,10 @@ services:
       - "${PROXY_PORT:-3050}:3050"
     environment:
       PORT: "3050"
+      # 首次启动会自动生成 adminToken 并写入 /app/config.json；
+      # 也可以挂载自己的 config.json，或用 CC_ADMIN_TOKEN 覆盖。
+    volumes:
+      - ./config.json:/app/config.json
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--spider", "http://127.0.0.1:3050/health"]

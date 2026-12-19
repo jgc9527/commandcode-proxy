@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { mkdtempSync, copyFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, copyFileSync, existsSync, rmSync, cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,10 +102,11 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
   // 自建的临时工作目录用完必须删；调用方传了 cwd 则由调用方负责。
   const ownWorkdir = cwd === undefined;
   const workdir = cwd ?? mkdtempSync(join(tmpdir(), 'ccp-test-'));
-  copyFileSync(join(REPO, 'proxy.mjs'), join(workdir, 'proxy.mjs'));
-  if (!existsSync(join(workdir, 'config.json'))) {
-    copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
-  }
+  // v2：项目是 proxy.mjs + server/ 多文件，整目录拷贝进临时 workdir（跳过体积大的目录与 config.json）
+  const hadConfig = existsSync(join(workdir, 'config.json')) ? readFileSync(join(workdir, 'config.json')) : null;
+  cpSync(REPO, workdir, { recursive: true, filter: (src) => src === REPO || !/node_modules|[/\\]ui([/\\]|$)|[/\\]\.git|[/\\]test([/\\]|$)|[/\\]design([/\\]|$)|[/\\]config\.json$/.test(src) });
+  if (hadConfig !== null) writeFileSync(join(workdir, 'config.json'), hadConfig);
+  else copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
   const child = spawn(process.execPath, ['proxy.mjs'], {
     cwd: workdir,
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
