@@ -33,13 +33,30 @@ curl http://127.0.0.1:3050/v1/chat/completions \
 docker compose up -d               # 或 docker build -t ccp-console . && docker run -p 3050:3050 ccp-console
 ```
 
-### 方式 C：单文件二进制（CI 产物）
+### 方式 C：Linux 一键安装（systemd）
+
+在 Linux 服务器（`linux/amd64` / `linux/arm64`）上直接运行预编译二进制并交给 systemd 托管，免装 Docker：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash
+```
+
+脚本会：识别架构 → 从 GitHub Releases 下载 `ccp-console-linux-{x64,arm64}` 与 `checksums.txt` → **强制校验 SHA-256** → 创建系统用户 `ccp` 与数据目录 `/var/lib/ccp-console`（`0700`）→ 安装到 `/opt/ccp-console` → 写入并启用 `ccp-console.service`（`CCP_ROOT` 指向数据目录）→ 启动后打印控制台地址与首次生成的 `adminToken`。
+
+可选环境变量：`CCP_VERSION=v2.0.0`（默认 latest）、`CCP_INSTALL_DIR`、`CCP_DATA_DIR`、`CCP_PORT`（默认 3050）、`CCP_HOST`、`CCP_REPO`、`CCP_RELEASE_BASE`（镜像/内网基址）；卸载 `sudo bash install-linux.sh --uninstall`。
+
+```bash
+# 例：指定版本与端口
+curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo CCP_VERSION=v2.0.0 CCP_PORT=8080 bash
+```
+
+### 方式 D：单文件二进制（CI 产物）
 
 GitHub Actions（`.github/workflows/build.yml`）在每次 push 时构建：
 
 | 产物 | 来源 |
 |---|---|
-| `ccp-console-linux-x64` / `ccp-console-linux-arm64` | 每个 commit 的 workflow artifact；`v*` tag 还会挂到 GitHub Release |
+| `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `checksums.txt` | 每个 commit 的 workflow artifact；`v*` tag 还会挂到 GitHub Release（附 `checksums.txt`，安装脚本强制校验） |
 | `ghcr.io/jgc9527/commandcode-proxy:latest` / `:release` | `release` 分支与 `v*` tag 的多架构镜像 |
 
 二进制用法：把可执行文件放到任意目录直接运行（`config.json` 放在同目录或 `CCP_ROOT` 指定目录；首次启动自动生成 adminToken 并写入 config.json）。
@@ -123,6 +140,23 @@ npm run build:bin    # 需要 bun：bun build --compile --minify proxy.mjs → d
 npm test             # node --test test/*.test.mjs（182 个测试，全部走 loopback mock）
 ```
 
+## 上游仓库与致谢
+
+本项目的反代核心来自 [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy)（MIT）：
+`server/` 中的协议实现（设备指纹、生命周期预请求、上游闪断重试、Web search、模型目录、OpenAI Chat / Responses 与 Anthropic Messages 翻译）均移植自该仓库的 `proxy.mjs`，行为对齐其 173 个测试。完整协议说明与免责声明见 [README_legacy.md](./README_legacy.md)。
+
+v2 在此基础上新增了控制面 WebUI、`/admin/api/*` 管理面、遥测与日志环、运行时热配置，以及单文件二进制与发布工作流。
+
+控制台设计系统来自 [Ant Design Pro](https://github.com/ant-design/ant-design-pro)（MIT，v6）：`ui/` 的 Umi Max 配置、ProLayout、antd 主题 token、`createStyles` 约定均沿用其脚手架。
+
+感谢原仓库作者与所有贡献者：
+
+- [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy) 及其贡献者（含 issue #7 / #17 / #18 / #19 / #20 / #25 / #36 / #55 / #76 等修复与 @jinyu2022 的指纹 PR）
+- [ant-design/ant-design-pro](https://github.com/ant-design/ant-design-pro)、[ant-design/ant-design](https://github.com/ant-design/ant-design)、[ant-design/pro-components](https://github.com/ant-design/pro-components)
+- [UmiJS](https://github.com/umijs/umi)、[Bun](https://github.com/oven-sh/bun)（单文件二进制编译）
+
+本项目与 Command Code 官方无关联；仅用于学习与研究，请遵守其服务条款。
+
 ## 许可
 
-MIT（见 LICENSE）。原项目说明与免责声明见 [README_legacy.md](./README_legacy.md)。
+MIT（见 LICENSE）。

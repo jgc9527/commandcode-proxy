@@ -55,17 +55,26 @@ jobs:
         run: |
           bun build --compile --minify --target bun-linux-arm64 proxy.mjs --outfile dist-bin/ccp-console-linux-arm64
 
+      - name: Generate checksums.txt (SHA-256)
+        run: |
+          cd dist-bin
+          sha256sum ccp-console-linux-x64 ccp-console-linux-arm64 > checksums.txt
+          cat checksums.txt
+
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
           name: ccp-console-binaries
           path: dist-bin/*
 
-      - name: Attach binaries to GitHub Release
+      - name: Attach binaries + checksums to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-bin/*
+          files: |
+            dist-bin/ccp-console-linux-x64
+            dist-bin/ccp-console-linux-arm64
+            dist-bin/checksums.txt
           generate_release_notes: true
 
   docker:
