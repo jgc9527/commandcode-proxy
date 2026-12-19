@@ -174,8 +174,8 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		return
 	}
 
-	// ── Command Code 账号回调（无需控制台认证：由 commandcode.ai 浏览器跳转触发，凭一次性 state 校验） ──
-	if path == "/admin/api/account/callback" && method == "GET" {
+	// ── Command Code 账号回调（无需控制台认证：由 commandcode.ai 浏览器跳转 / Studio 表单提交触发，凭一次性 state 校验） ──
+	if path == "/admin/api/account/callback" && (method == "GET" || method == "POST") {
 		handleAccountCallback(w, r)
 		return
 	}

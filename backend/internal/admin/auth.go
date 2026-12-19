@@ -162,6 +162,7 @@ func IsAuthed(r *http.Request) bool {
 }
 
 // SameOrigin 同源校验：改了 Origin 的跨站写请求一律拒绝。
+// 若请求带 X-Forwarded-Host（反向代理改写了 Host），Origin 的主机与之匹配也算同源。
 func SameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -171,7 +172,13 @@ func SameOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return u.Host == r.Host
+	if u.Host == r.Host {
+		return true
+	}
+	if fh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); fh != "" && strings.EqualFold(u.Host, fh) {
+		return true
+	}
+	return false
 }
 
 func itoa(n int) string {

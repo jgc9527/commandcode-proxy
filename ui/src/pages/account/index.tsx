@@ -63,7 +63,6 @@ export default function AccountPage() {
   const finishBind = useCallback(async (label: string) => {
     stopPolling();
     setWaiting(false);
-    try { pollRef.current?.popup?.close(); } catch { /* ignore */ }
     setBusy(true);
     try {
       const next = await api.account();
@@ -204,6 +203,10 @@ export default function AccountPage() {
 
   const loggedIn = !!summary?.loggedIn;
   const statusText = loggedIn ? '已绑定' : '未绑定';
+  const isLoopbackHost = (() => {
+    const h = window.location.hostname;
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  })();
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
@@ -258,6 +261,11 @@ export default function AccountPage() {
             <div style={{ fontSize: 12, lineHeight: '20px', color: token.colorTextTertiary, marginBottom: 12 }}>
               在新窗口打开 commandcode.ai 登录页（与官方 CLI 同一授权入口），授权完成后自动返回并保存密钥。
             </div>
+            {!isLoopbackHost && (
+              <div style={{ fontSize: 12, lineHeight: '20px', color: '#d46b08', marginBottom: 12 }}>
+                Command Code 只接受本机回环回调（127.0.0.1）：当前是通过 {window.location.host} 访问的，浏览器授权需在运行本服务的机器上用 localhost / 127.0.0.1 打开控制台；远程访问请使用右侧「粘贴 API 密钥」。
+              </div>
+            )}
             {!waiting ? (
               <Button type="primary" icon={<LoginOutlined />} loading={busy} onClick={startBrowserBind} disabled={loading}>使用 Command Code 账号登录</Button>
             ) : (

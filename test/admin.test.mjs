@@ -293,15 +293,15 @@ test('Command Code 账号绑定：浏览器回调流程（需登录控制台；s
     const u = new URL(authUrl);
     assert.equal(u.searchParams.get('state'), state);
     assert.equal(u.searchParams.get('mode'), 'redirect');
-    assert.equal(u.searchParams.get('callback'), proxy.base + '/admin/api/account/callback');
+    assert.equal(u.searchParams.get('callback'), proxy.base + '/callback', '回调地址必须是 localhost（与官方 CLI 一致）');
     // 初始状态 pending
     const s0 = await (await fetch(proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(state), { headers: auth })).json();
     assert.equal(s0.status, 'pending');
     // 错误 state 回调被拒
-    const bad = await proxy.get('/admin/api/account/callback?state=wrong&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
+    const bad = await proxy.get('/callback?state=wrong&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
     assert.equal(bad.status, 400);
     // 正确回调：无需控制台认证（由 commandcode.ai 跳转），凭 state 校验
-    const cb = await proxy.get('/admin/api/account/callback?state=' + encodeURIComponent(state) + '&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
+    const cb = await proxy.get('/callback?state=' + encodeURIComponent(state) + '&apiKey=user_goodkey123456&userId=u_1&userName=alice&keyName=cli');
     assert.equal(cb.status, 200);
     const cbHtml = await cb.text();
     assert.ok(cbHtml.includes('账号已绑定'), '回调页面提示账号已绑定');
@@ -409,12 +409,33 @@ test('Command Code 账号绑定：错误回调进入 error 状态；请求头密
     assert.equal(s2.status, 'expired');
     // 回调缺 apiKey → 400 且 status=error
     const st2 = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: s.proxy.base } })).json();
-    const cb2 = await s.proxy.get('/admin/api/account/callback?state=' + encodeURIComponent(st2.state) + '&userId=u&userName=alice&keyName=cli');
+    const cb2 = await s.proxy.get('/callback?state=' + encodeURIComponent(st2.state) + '&userId=u&userName=alice&keyName=cli');
     assert.equal(cb2.status, 400);
     assert.equal((await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st2.state), { headers: auth })).json()).status, 'error');
     // 跨站 start 被拒
     const cross = await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: 'https://evil.example' } });
     assert.equal(cross.status, 403);
+    // 非回环 Host（局域网 IP / 域名访问）时回调地址仍为 localhost（Command Code Studio 只接受 localhost 回调）
+    const lan = await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Host: '192.168.1.50:3050', 'X-Forwarded-Host': '192.168.1.50:3050', Origin: 'http://192.168.1.50:3050' } });
+    assert.equal(lan.status, 200);
+    const lanJ = await lan.json();
+    assert.equal(new URL(lanJ.authUrl).searchParams.get('callback'), 'http://127.0.0.1:' + s.proxy.port + '/callback', 'LAN/域名访问时回调地址也应是本机回环地址');
+    // Studio mode=redirect 的表单 POST 回调（官方 CLI 当前路径）：application/x-www-form-urlencoded
+    const st3 = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: s.proxy.base } })).json();
+    const formBody = new URLSearchParams({ apiKey: 'user_formkey1234567', state: st3.state, userId: 'u_2', userName: 'bob', keyName: 'cli-form' }).toString();
+    const cb3 = await fetch(s.proxy.base + '/callback', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formBody });
+    assert.equal(cb3.status, 200);
+    assert.equal(cb3.headers.get('set-cookie'), null, '表单回调同样不签发会话 Cookie');
+    assert.equal((await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st3.state), { headers: auth })).json()).status, 'ok');
+    assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf-8')).apiKey, 'user_formkey1234567');
+    // 非 redirect 模式的 JSON POST 回调：返回 JSON
+    const st4 = await (await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { ...auth, Origin: s.proxy.base } })).json();
+    const cb4 = await fetch(s.proxy.base + '/admin/api/account/callback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ apiKey: 'user_jsonkey1234567', state: st4.state, userId: 'u_3', userName: 'carol', keyName: 'cli-json' }) });
+    assert.equal(cb4.status, 200);
+    assert.equal((await cb4.json()).ok, true);
+    assert.equal((await (await fetch(s.proxy.base + '/admin/api/account/status?state=' + encodeURIComponent(st4.state), { headers: auth })).json()).status, 'ok');
+    // 回调只接受 GET/POST
+    assert.equal((await fetch(s.proxy.base + '/callback', { method: 'PUT' })).status, 405);
     // 未认证调用账号绑定接口（回调除外）一律 401
     assert.equal((await fetch(s.proxy.base + '/admin/api/account')).status, 401);
     assert.equal((await fetch(s.proxy.base + '/admin/api/account/start', { method: 'POST', headers: { Origin: s.proxy.base } })).status, 401);

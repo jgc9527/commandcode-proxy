@@ -5,8 +5,9 @@
 //
 // 浏览器流程对齐官方 CLI `cmd login`（command-code@1.100.1）：
 //   1. 「账号」页发起 POST /admin/api/account/start，生成一次性 state；
-//   2. 弹窗打开 https://commandcode.ai/studio/auth/cli?callback=<本服务回调>&state=<state>&mode=redirect，
-//      用户在 commandcode.ai 登录后，官方页面 302 回 <callback>?apiKey=user_…&state=…&userId=…&userName=…&keyName=…；
+//   2. 弹窗打开 https://commandcode.ai/studio/auth/cli?callback=<本机回环回调>&state=<state>&mode=redirect，
+//      用户在 commandcode.ai 授权后，Studio 以表单 POST（或非 redirect 模式下的 JSON POST / GET 重定向）
+//      把 apiKey / state / userId / userName / keyName 回传到本服务 /callback（仅接受 localhost 回调）；
 //   3. 回调校验 state，把 API 密钥写入 config.json 的 apiKey（与官方 CLI 的 ~/.commandcode/auth.json 对应）；
 //      「账号」页轮询 /admin/api/account/status 感知完成后刷新账号状态。
 //
@@ -23,10 +24,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -176,24 +179,33 @@ func studioBaseURL() string {
 	return "https://commandcode.ai"
 }
 
-// requestOrigin 取当前控制台的对外 origin（用于拼接回调地址）。
-func requestOrigin(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+// accountCallbackURL 返回给 commandcode.ai 的回调地址。
+// Command Code Studio 只接受 localhost 回调（官方 CLI 也是 http://127.0.0.1:<port>/callback），
+// 因此无论控制台是通过 LAN IP 还是域名访问，回调地址都固定用回环地址 + 本服务监听端口；
+// 路径与官方 CLI 保持一致（/callback），避免 Studio 对回调路径的校验差异。
+func accountCallbackURL(r *http.Request) string {
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	port := config.Get().Port
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		if isLoopbackHost(h) {
+			// 通过 localhost / 127.0.0.1 / [::1] 访问时沿用请求里的端口（例如反代把 3050 映射成 80），
+			// 主机统一写成 127.0.0.1（与官方 CLI 一致，Studio 一定接受）
+			if n, err2 := strconv.Atoi(p); err2 == nil && n > 0 {
+				port = n
+			}
+		} else if n, err2 := strconv.Atoi(p); err2 == nil && n > 0 {
+			port = n
+		}
 	}
-	if p := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); p == "https" || p == "http" {
-		scheme = p
+	if port <= 0 {
+		port = 3050
 	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = fmt.Sprintf("127.0.0.1:%d", config.Get().Port)
-	}
-	return scheme + "://" + host
+	return fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 }
 
-func accountCallbackURL(r *http.Request) string {
-	return requestOrigin(r) + "/admin/api/account/callback"
+func isLoopbackHost(h string) bool {
+	h = strings.Trim(h, "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
 // whoamiLookup 用 API 密钥向 Command Code 查询账号信息（GET {apiBase}/v1/whoami，与官方 CLI 一致）。
@@ -417,17 +429,70 @@ a{display:inline-block;color:#1677ff;font-size:13px;text-decoration:none}a:hover
 	_, _ = io.WriteString(w, page)
 }
 
-// handleAccountCallback GET /admin/api/account/callback：commandcode.ai 登录完成后的浏览器回跳。
+// HandleAccountCallback 供根路径 /callback 调用（与官方 CLI 相同的回调路径）。
+func HandleAccountCallback(w http.ResponseWriter, r *http.Request) { handleAccountCallback(w, r) }
+
+// handleAccountCallback 处理 commandcode.ai 的回跳：兼容 GET 查询参数（旧式重定向）、
+// POST application/json（Studio 非 redirect 模式 fetch 回调）与
+// POST application/x-www-form-urlencoded（Studio mode=redirect 的表单提交，即官方 CLI 当前使用的路径）。
 func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	var q url.Values
+	isJSON := false
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		q = r.URL.Query()
+	case http.MethodPost:
+		ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+		switch ct {
+		case "application/json":
+			isJSON = true
+			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil {
+				httpx.SendJSON(w, 400, map[string]any{"error": "无法读取请求体"})
+				return
+			}
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err != nil {
+				httpx.SendJSON(w, 400, map[string]any{"error": "需要 JSON 对象"})
+				return
+			}
+			q = url.Values{}
+			for k, v := range m {
+				if s, ok := v.(string); ok {
+					q.Set(k, s)
+				}
+			}
+		default:
+			if err := r.ParseForm(); err != nil {
+				httpx.SendJSON(w, 400, map[string]any{"error": "无法解析表单"})
+				return
+			}
+			q = r.PostForm
+		}
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
+		return
+	}
 	state := q.Get("state")
 	now := time.Now().UnixMilli()
 	accountMu.Lock()
 	pruneAccountPendingLocked(now)
 	p := accountPending[state]
 	accountMu.Unlock()
+	respond := func(status int, title, message string, ok bool, st string) {
+		if isJSON {
+			if ok {
+				httpx.SendJSON(w, status, map[string]any{"ok": true})
+			} else {
+				httpx.SendJSON(w, status, map[string]any{"ok": false, "error": message})
+			}
+			return
+		}
+		renderAccountPage(w, status, title, message, ok, st)
+	}
 	if state == "" || p == nil {
-		renderAccountPage(w, 400, "登录请求已失效", "请返回控制台「账号」页，重新发起 Command Code 账号绑定。", false, "")
+		respond(400, "登录请求已失效", "请返回控制台「账号」页，重新发起 Command Code 账号绑定。", false, "")
 		return
 	}
 	if errCode := q.Get("error"); errCode != "" {
@@ -442,7 +507,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 		p.status = "error"
 		p.errMsg = msg
 		accountMu.Unlock()
-		renderAccountPage(w, 200, "登录未完成", msg, false, "")
+		respond(200, "登录未完成", msg, false, "")
 		return
 	}
 	apiKey := sanitizeAccountKey(q.Get("apiKey"))
@@ -451,7 +516,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 		p.status = "error"
 		p.errMsg = "回调参数缺失，请重新登录。"
 		accountMu.Unlock()
-		renderAccountPage(w, 400, "登录失败", "回调参数缺失或 API 密钥格式不正确，请返回控制台重试。", false, "")
+		respond(400, "登录失败", "回调参数缺失或 API 密钥格式不正确，请返回控制台重试。", false, "")
 		return
 	}
 	userID := strings.TrimSpace(q.Get("userId"))
@@ -469,7 +534,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 		p.status = "error"
 		p.errMsg = "Command Code 拒绝了该 API 密钥。"
 		accountMu.Unlock()
-		renderAccountPage(w, 401, "登录失败", "Command Code 拒绝了该 API 密钥，请返回控制台重试。", false, "")
+		respond(401, "登录失败", "Command Code 拒绝了该 API 密钥，请返回控制台重试。", false, "")
 		return
 	}
 	if err := config.SetAPIKey(apiKey); err != nil {
@@ -477,7 +542,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 		p.status = "error"
 		p.errMsg = "保存 API 密钥失败。"
 		accountMu.Unlock()
-		renderAccountPage(w, 500, "登录失败", "保存 API 密钥失败，请检查 config.json 是否可写。", false, "")
+		respond(500, "登录失败", "保存 API 密钥失败，请检查 config.json 是否可写。", false, "")
 		return
 	}
 	profile := &AccountProfile{
@@ -494,7 +559,7 @@ func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
 	if userName != "" {
 		who = "Command Code 账号 " + userName
 	}
-	renderAccountPage(w, 200, "账号已绑定", "已绑定 "+who+"，可以关闭此窗口返回控制台。", true, state)
+	respond(200, "账号已绑定", "已绑定 "+who+"，可以关闭此窗口返回控制台。", true, state)
 }
 
 // handleAccountToken POST /admin/api/account/token {apiKey}（需认证）：粘贴 API 密钥绑定账号。

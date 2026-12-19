@@ -170,6 +170,12 @@ func route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Command Code 账号绑定回调（与官方 CLI 相同的 /callback 路径，凭一次性 state 校验）
+	if path == "/callback" {
+		admin.HandleAccountCallback(w, r)
+		return
+	}
+
 	// WebUI 静态（/ 与 /ui/*）：不发 CORS 通配
 	if path == "/" || path == "/ui" || strings.HasPrefix(path, "/ui/") {
 		if admin.HandleStatic(w, r) {

@@ -125,7 +125,8 @@ ccp-console/
 
 - `POST /admin/api/session {token}` → 200 + `Set-Cookie: ccp_session=…; HttpOnly; SameSite=Strict`；错误 401「令牌不正确。」；按 IP 限速（10 次/分钟）
 - `GET/DELETE /admin/api/session`
-- `POST /admin/api/account/start` → `{state, authUrl}`（需登录）：生成一次性 state 与 Command Code 授权地址（浏览器打开 `commandcode.ai/studio/auth/cli`，回调到 `/admin/api/account/callback` 后校验 state 并写入 `config.json` 的 `apiKey`；回调不签发控制台会话）
+- `POST /admin/api/account/start` → `{state, authUrl}`（需登录）：生成一次性 state 与 Command Code 授权地址（浏览器打开 `commandcode.ai/studio/auth/cli`，授权后 Studio 把密钥回传到本机回环 `/callback`，校验 state 后写入 `config.json` 的 `apiKey`；回调不签发控制台会话）
+- `GET/POST /callback`（回调地址，无需认证，凭一次性 state 校验）：接收 Studio 的表单 POST / JSON POST / GET 重定向回传；`/admin/api/account/callback` 同样兼容
 - `GET /admin/api/account/status?state=…`（需登录）→ `pending | ok | error | expired`（「账号」页轮询）
 - `POST /admin/api/account/token {apiKey}`（需登录）→ 用 `GET {apiBase}/v1/whoami` 校验后保存（手动粘贴 API 密钥）
 - `GET/DELETE /admin/api/account` → 当前已绑定的 Command Code 账号摘要（不含密钥）/ 解除绑定
@@ -144,7 +145,7 @@ ccp-console/
 
 **Command Code 账号绑定**在登录后的控制台侧边栏「账号」页（`/ui/account`）中，与控制台登录相互独立：
 
-1. **浏览器授权**：点击「使用 Command Code 账号登录」→ 新窗口打开 `commandcode.ai/studio/auth/cli`（与官方 CLI `cmd login` 同一授权入口）→ 授权后浏览器跳回本服务回调 → 自动返回并绑定。
+1. **浏览器授权**：点击「使用 Command Code 账号登录」→ 新窗口打开 `commandcode.ai/studio/auth/cli`（与官方 CLI `cmd login` 同一授权入口）→ 授权后 Studio 把密钥回传到本机回环 `/callback`（Command Code 只接受 localhost 回调，因此需在运行本服务的机器上用 `localhost` / `127.0.0.1` 打开控制台）→ 自动返回并绑定。
 2. **粘贴 API 密钥**：在 `commandcode.ai/studio` 创建 `user_` 开头的密钥后粘贴，经 `/v1/whoami` 校验后保存。
 
 绑定后的账号密钥保存在本机 `config.json` 的 `apiKey`，仅在代理请求未携带 `Authorization` / `x-api-key` 时作为兜底（请求头里的密钥始终优先）；可随时在「账号」页解除绑定。
