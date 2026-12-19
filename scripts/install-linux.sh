@@ -31,7 +31,7 @@ warn() { printf '\033[1;33m[ccp]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[ccp]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+  sed -n '2,14p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
   exit 0
 }
 
