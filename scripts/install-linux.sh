@@ -65,14 +65,117 @@ case "$(uname -m)" in
   *) die "不支持的架构：$(uname -m)（仅支持 x86_64 / aarch64）" ;;
 esac
 
-# ── 下载工具 ──
-if command -v curl >/dev/null 2>&1; then
-  DL() { curl -fsSL --retry 3 --retry-delay 2 -o "$2" "$1"; }
-elif command -v wget >/dev/null 2>&1; then
-  DL() { wget -q -O "$2" "$1"; }
-else
-  die "需要 curl 或 wget"
-fi
+# ── 下载（带进度条） ──
+# 进度条写 stderr（\r 覆盖同一行）；非交互环境（非 TTY）自动退化为静默下载。
+has_curl=0; command -v curl >/dev/null 2>&1 && has_curl=1
+has_wget=0; command -v wget >/dev/null 2>&1 && has_wget=1
+[ "$has_curl" = 1 ] || [ "$has_wget" = 1 ] || die "需要 curl 或 wget"
+
+# 读取 URL 的 Content-Length（跟随重定向；拿不到返回空）
+content_length() {
+  local url="$1" len=""
+  if [ "$has_curl" = 1 ]; then
+    len="$(curl -fsIL --max-time 15 "$url" 2>/dev/null | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+/ {v=$2} END{print v}')"
+  elif [ "$has_wget" = 1 ]; then
+    len="$(wget --spider -S --max-time 15 "$url" 2>&1 | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /content-length:/ {v=$2} END{print v}')"
+  fi
+  case "$len" in ''|*[!0-9]*) echo "" ;; *) echo "$len" ;; esac
+}
+
+fmt_bytes() {
+  awk -v b="${1:-0}" 'BEGIN{
+    if (b >= 1073741824) printf "%.2f GB", b / 1073741824;
+    else if (b >= 1048576) printf "%.1f MB", b / 1048576;
+    else if (b >= 1024) printf "%.1f KB", b / 1024;
+    else printf "%d B", b;
+  }'
+}
+
+now_ms() {
+  local ms=""
+  ms="$(date +%s%3N 2>/dev/null || true)"
+  case "$ms" in ''|*[!0-9]*) ms=$(( $(date +%s) * 1000 )) ;; esac
+  echo "$ms"
+}
+
+file_size() {
+  local f="$1" n=0
+  if [ -f "$f" ]; then n="$(wc -c < "$f" 2>/dev/null || echo 0)"; n="${n// /}"; fi
+  echo "${n:-0}"
+}
+
+# 画一行进度： [####----] 45%  73.6 MB / 163.3 MB  12.4 MB/s  剩余 7s
+draw_progress() {
+  local size="$1" total="$2" speed="$3" width=28 pct=0 filled=0 bar="" i=0 line=""
+  if [ -n "$total" ] && [ "$total" -gt 0 ] 2>/dev/null; then
+    pct=$(( size * 100 / total ))
+    [ "$pct" -gt 100 ] && pct=100
+    filled=$(( pct * width / 100 ))
+    while [ "$i" -lt "$width" ]; do
+      if [ "$i" -lt "$filled" ]; then bar="${bar}#"; else bar="${bar}-"; fi
+      i=$(( i + 1 ))
+    done
+    line="$(printf '  [%s] %3d%%  %s / %s' "$bar" "$pct" "$(fmt_bytes "$size")" "$(fmt_bytes "$total")")"
+    if [ "${speed:-0}" -gt 0 ] 2>/dev/null; then
+      line="$line  $(fmt_bytes "$speed")/s"
+      local eta=$(( (total - size) / speed ))
+      [ "$eta" -gt 0 ] && line="$line  剩余 ${eta}s"
+    fi
+  else
+    line="  $(fmt_bytes "$size")"
+    if [ "${speed:-0}" -gt 0 ] 2>/dev/null; then line="$line  $(fmt_bytes "$speed")/s"; fi
+  fi
+  printf '\r\033[K%s' "$line" >&2
+}
+
+# DL <url> <out>：下载并在 TTY 上显示进度条
+DL() {
+  local url="$1" out="$2" total=""
+  total="$(content_length "$url")"
+  # 非交互环境：静默下载
+  if [ ! -t 2 ]; then
+    if [ "$has_curl" = 1 ]; then
+      curl -fsSL --retry 3 --retry-delay 2 -o "$out" "$url"
+    else
+      wget -q -O "$out" "$url"
+    fi
+    return $?
+  fi
+  # 交互：后台下载 + 轮询文件大小刷新进度条（后台任务不读 stdin，避免抢走脚本输入）
+  local pid rc=0
+  if [ "$has_curl" = 1 ]; then
+    curl -fsSL --retry 3 --retry-delay 2 -o "$out" "$url" </dev/null &
+  else
+    wget -q -O "$out" "$url" </dev/null &
+  fi
+  pid=$!
+  local last_ms last_size size=0 speed=0 cur_ms
+  last_ms="$(now_ms)"; last_size=0
+  while kill -0 "$pid" 2>/dev/null; do
+    size="$(file_size "$out")"
+    cur_ms="$(now_ms)"
+    if [ $(( cur_ms - last_ms )) -ge 500 ]; then
+      speed=$(( (size - last_size) * 1000 / (cur_ms - last_ms) ))
+      [ "$speed" -lt 0 ] && speed=0
+      last_ms="$cur_ms"; last_size="$size"
+    fi
+    draw_progress "$size" "$total" "$speed"
+    sleep 0.2
+  done
+  wait "$pid" || rc=$?
+  size="$(file_size "$out")"
+  if [ "$rc" -eq 0 ]; then
+    if [ -n "$total" ] && [ "$total" -gt 0 ] 2>/dev/null; then
+      draw_progress "$total" "$total" 0
+    else
+      draw_progress "$size" "" 0
+    fi
+    printf '\n' >&2
+  else
+    printf '\n' >&2
+  fi
+  return "$rc"
+}
 
 # ── 下载基址 ──
 if [ "$VERSION" = "latest" ]; then

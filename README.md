@@ -41,7 +41,7 @@ docker compose up -d               # 或 docker build -t ccp-console . && docker
 curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash
 ```
 
-脚本会：识别架构 → 从 GitHub Releases 下载 `ccp-console-linux-{x64,arm64}` 与 `checksums.txt` → **强制校验 SHA-256** → 创建系统用户 `ccp` 与数据目录 `/var/lib/ccp-console`（`0700`）→ 安装到 `/opt/ccp-console` → 写入并启用 `ccp-console.service`（`CCP_ROOT` 指向数据目录）→ 启动后打印控制台地址与首次生成的 `adminToken`。
+脚本会：识别架构 → 从 GitHub Releases 下载 `ccp-console-linux-{x64,arm64}` 与 `checksums.txt`（TTY 下显示进度条：百分比 / 已下载 / 速度 / 剩余时间；非交互环境自动静默）→ **强制校验 SHA-256** → 创建系统用户 `ccp` 与数据目录 `/var/lib/ccp-console`（`0700`）→ 安装到 `/opt/ccp-console` → 写入并启用 `ccp-console.service`（`CCP_ROOT` 指向数据目录）→ 启动后打印控制台地址与首次生成的 `adminToken`。
 
 可选环境变量：`CCP_VERSION=v2.0.0`（默认 latest）、`CCP_INSTALL_DIR`、`CCP_DATA_DIR`、`CCP_PORT`（默认 3050）、`CCP_HOST`、`CCP_REPO`、`CCP_RELEASE_BASE`（镜像/内网基址）；卸载 `sudo bash install-linux.sh --uninstall`。
 
