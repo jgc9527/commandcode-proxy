@@ -200,7 +200,7 @@ func RefreshModelsNow(apiKey string) []Model {
 // Models 是 GET /v1/models 的 handler。
 func Models(w http.ResponseWriter, r *http.Request) {
 	c := NewCtx(w, r)
-	apiKey := httpx.GetAPIKey(r.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(r.Header)
 	models := FetchModels(apiKey)
 	now := util.NowUnix()
 	data := make([]any, 0, len(models))

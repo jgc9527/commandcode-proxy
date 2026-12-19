@@ -100,16 +100,31 @@ func Login(token, ip string) (ok bool, sid string, status int, errMsg string) {
 		return false, "", 401, "令牌不正确。"
 	}
 	delete(loginAttempts, ip)
+	sid = createSessionLocked(now)
+	return true, sid, 200, ""
+}
+
+// createSessionLocked 在已持有 mu 时创建会话。
+func createSessionLocked(now int64) string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	sid := hex.EncodeToString(b)
 	for k, s := range sessions {
 		if s.expiresAt <= now {
 			delete(sessions, k)
 		}
 	}
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	sid = hex.EncodeToString(b)
 	sessions[sid] = session{expiresAt: now + sessionTTLMs}
-	return true, sid, 200, ""
+	return sid
+}
+
+// CreateSession 创建一个新的控制台会话并返回 sid（供令牌登录 / Command Code 账号登录共用）。
+func CreateSession() string {
+	now := time.Now().UnixMilli()
+	mu.Lock()
+	sid := createSessionLocked(now)
+	mu.Unlock()
+	return sid
 }
 
 // Logout 注销当前会话。

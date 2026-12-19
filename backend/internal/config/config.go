@@ -594,7 +594,7 @@ var fieldRules = map[string]fieldRule{
 	"host":                   {kind: "string", restart: true},
 	"apiBase":                {kind: "url"},
 	"projectSlug":            {kind: "string"},
-	"apiKey":                 {kind: "string"},
+	"apiKey":                 {kind: "secret"},
 	"logFile":                {kind: "string"},
 	"logLevel":               {kind: "enum", values: []string{"debug", "info", "warn", "error"}},
 	"zdr":                    {kind: "bool"},
@@ -693,6 +693,12 @@ func validateField(key string, value any) validated {
 			return validated{reason: "只支持 http:// CONNECT 代理"}
 		}
 		return validated{ok: true, value: s}
+	case "secret":
+		s := strings.TrimSpace(toStr(value))
+		if strings.HasPrefix(s, "••") {
+			return validated{reason: "已隐藏的值不可回写，请填写明文"}
+		}
+		return validated{ok: true, value: s}
 	case "adminToken":
 		s := toStr(value)
 		if len(s) < 8 {
@@ -774,6 +780,28 @@ func Update(patch map[string]any) UpdateResult {
 	return UpdateResult{OK: true, Applied: applied, Rejected: rejected, RestartRequired: restartRequired, FingerprintChanged: fpChanged}
 }
 
+// SetAPIKey 把 Command Code API 密钥写入 config.json 的 apiKey 并热生效（账号登录回调 / 手动登录 / 解绑共用）。
+// 该字段不走 Update 的环境变量拒绝逻辑：账号登录是本地操作，允许覆盖文件值；若 apiKey 由环境变量覆写则同样写文件（环境变量仍优先）。
+func SetAPIKey(key string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	fileValues := readConfigFileLocked()
+	nextFile := map[string]any{}
+	for k, v := range fileValues {
+		nextFile[k] = v
+	}
+	nextFile["apiKey"] = key
+	if err := writeConfigFileLocked(nextFile); err != nil {
+		return err
+	}
+	next := *current.Load()
+	next.APIKey = key
+	sources["apiKey"] = "file"
+	applyRuntime(&next)
+	current.Store(&next)
+	return nil
+}
+
 // readConfigFileLocked / writeConfigFileLocked 在已持有 mu 时使用。
 func readConfigFileLocked() map[string]any {
 	parseErr = ""
@@ -824,6 +852,14 @@ func Snapshot() map[string]any {
 		}
 		if k == "fingerprintSalt" {
 			if cfg.FingerprintSalt != "" {
+				values[k] = "••••••（已设置）"
+			} else {
+				values[k] = ""
+			}
+			continue
+		}
+		if k == "apiKey" {
+			if cfg.APIKey != "" {
 				values[k] = "••••••（已设置）"
 			} else {
 				values[k] = ""

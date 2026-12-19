@@ -52,7 +52,7 @@ func handleResponses(c *Ctx) {
 		sendResponsesError(c, 400, "invalid_request_error", "previous_response_id is not supported (this proxy is stateless); send the full input each turn", 0, false, nil)
 		return
 	}
-	apiKey := httpx.GetAPIKey(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
 	if apiKey == "" {
 		sendResponsesError(c, 401, "authentication_error", "Missing API key. Send in Authorization: Bearer <key> or x-api-key header", 0, false, nil)
 		return

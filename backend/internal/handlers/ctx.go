@@ -171,7 +171,7 @@ func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 			v := float64(st.firstByteAt - st.startedAt)
 			ttft = &v
 		}
-		apiKey := httpx.GetAPIKey(r.Header)
+		apiKey := httpx.GetAPIKeyOrConfig(r.Header)
 		keyID := ""
 		if apiKey != "" {
 			keyID = util.KeyIDOf(apiKey)

@@ -159,6 +159,20 @@ func GetAPIKey(h http.Header) string {
 	return ""
 }
 
+// GetAPIKeyOrConfig 优先取请求头里的 key；没有时回退到 config.json 的 apiKey
+// （通过控制台「Command Code 账号登录」或手动粘贴密钥保存的那把）。
+func GetAPIKeyOrConfig(h http.Header) string {
+	if k := GetAPIKey(h); k != "" {
+		return k
+	}
+	if k := config.Get().APIKey; k != "" {
+		if m := keyRe.FindString(k); m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
 // HeaderMap 把 http.Header 转为小写 key 的 map（对齐 Node 的 req.headers）。
 func HeaderMap(h http.Header) map[string]string {
 	out := map[string]string{}

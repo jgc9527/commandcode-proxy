@@ -155,6 +155,7 @@ export default function OverviewPage() {
             </div>
             {[
               ['上游地址', ov?.upstream?.host || '—'],
+              ['Command Code 账号', ov?.account?.loggedIn ? (ov.account.userName || ov.account.keyMask || '已登录') : '未登录（使用请求头密钥）'],
               ['CLI 版本（自动跟随）', ov ? `v${ov.upstream.version}${ov.upstream.versionCheckedAt ? ' · ' + fmtAgo(ov.upstream.versionCheckedAt) + '更新' : ''}` : '—'],
               ['模型目录来源', ov ? `${ov.models.source === 'provider' ? 'Provider API' : '内置列表'} · ${ov.models.count} 个` : '—'],
               ['目录版本', ov?.models.version ? `${ov.models.version}${ov.models.fetchedAt ? ' · ' + fmtAgo(ov.models.fetchedAt) : ''}` : '—'],

@@ -125,7 +125,7 @@ func HandleChat(c *Ctx) {
 		c.BodyErrorJSON(berr)
 		return
 	}
-	apiKey := httpx.GetAPIKey(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
 	if apiKey == "" {
 		c.SendJSON(401, map[string]any{"error": map[string]any{"message": "Missing API key. Send in Authorization: Bearer <key> or x-api-key header", "type": "auth_error"}})
 		return

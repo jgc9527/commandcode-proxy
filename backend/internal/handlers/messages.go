@@ -58,7 +58,7 @@ func handleMessages(c *Ctx) {
 		sendAnthropicError(c, 400, "invalid_request_error", "Invalid JSON body", 0, false, nil)
 		return
 	}
-	apiKey := httpx.GetAPIKey(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
 	if apiKey == "" {
 		c.SendJSON(401, map[string]any{"type": "error", "error": map[string]any{"type": "authentication_error", "message": "Missing API key. Send in Authorization: Bearer <key> or x-api-key header"}})
 		return

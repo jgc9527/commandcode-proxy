@@ -108,6 +108,7 @@ func OverviewPayload() map[string]any {
 		},
 		"requests": telemetry.Count(), "keys": keystore.Count(),
 		"webSearch": cfg.WebSearch, "zdr": cfg.ZDR, "logLevel": cfg.LogLevel,
+		"account": AccountSummary(),
 	}
 }
 
@@ -173,6 +174,24 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		return
 	}
 
+	// ── Command Code 账号登录（无需控制台认证：登录页自身使用） ──
+	if path == "/admin/api/account/start" && method == "POST" {
+		handleAccountStart(w, r)
+		return
+	}
+	if path == "/admin/api/account/status" && method == "GET" {
+		handleAccountStatus(w, r)
+		return
+	}
+	if path == "/admin/api/account/callback" && method == "GET" {
+		handleAccountCallback(w, r)
+		return
+	}
+	if path == "/admin/api/account/token" && method == "POST" {
+		handleAccountToken(w, r)
+		return
+	}
+
 	if !IsAuthed(r) {
 		httpx.SendJSON(w, 401, map[string]any{"error": "未登录或会话已过期"})
 		return
@@ -185,6 +204,10 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 
 	q := u.Query()
 	switch {
+	case path == "/admin/api/account" && method == "GET":
+		httpx.SendJSON(w, 200, AccountSummary())
+	case path == "/admin/api/account" && method == "DELETE":
+		handleAccountUnlink(w, r)
 	case path == "/admin/api/overview" && method == "GET":
 		httpx.SendJSON(w, 200, OverviewPayload())
 	case path == "/admin/api/events" && method == "GET":
