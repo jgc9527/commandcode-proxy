@@ -1,17 +1,13 @@
-// account.go：Command Code 账号绑定（浏览器授权回调 + 粘贴 API 密钥）。
+// account.go：Command Code 账号绑定（浏览器授权登录 + 粘贴 API 密钥）与账号详情。
 //
 // 账号绑定是控制台内的功能（侧边栏「账号」页），不参与控制台登录：
 // 控制台登录只认管理令牌（/admin/api/session），这些接口除回调外都要求已登录控制台。
 //
-// 浏览器流程对齐官方 CLI `cmd login`（command-code@1.100.1）：
-//   1. 「账号」页发起 POST /admin/api/account/start，生成一次性 state；
-//   2. 弹窗打开 https://commandcode.ai/studio/auth/cli?callback=<本机回环回调>&state=<state>&mode=redirect，
-//      用户在 commandcode.ai 授权后，Studio 以表单 POST（或非 redirect 模式下的 JSON POST / GET 重定向）
-//      把 apiKey / state / userId / userName / keyName 回传到本服务 /callback（仅接受 localhost 回调）；
-//   3. 回调校验 state，把 API 密钥写入 config.json 的 apiKey（与官方 CLI 的 ~/.commandcode/auth.json 对应）；
-//      「账号」页轮询 /admin/api/account/status 感知完成后刷新账号状态。
+// 浏览器流程见 login.go：本机 127.0.0.1 临时回环服务接收 Studio 回传（JSON/表单/GET），
+// 校验 state → whoami 校验密钥 → 写入 config.json 的 apiKey；「账号」页轮询 /admin/api/account/status。
 //
 // 手动流程：POST /admin/api/account/token {apiKey} —— 先用 GET {apiBase}/v1/whoami 校验密钥，再保存。
+// 账号详情：GET /admin/api/account/details —— 聚合 whoami / billing / usage（见 internal/account）。
 // 任何响应、日志都不回显完整 API 密钥。
 package admin
 
@@ -24,16 +20,14 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ccp-console/internal/account"
 	"ccp-console/internal/config"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
@@ -41,15 +35,13 @@ import (
 )
 
 const (
-	accountStateTTLMs   = 10 * 60 * 1000
-	accountMaxPending   = 200
 	accountWhoamiTO     = 8 * time.Second
 	accountRetryMs      = 60 * 1000
 	accountMaxFailures  = 10
 	accountFailureWinMs = 60 * 1000
 )
 
-var accountKeyRe = regexp.MustCompile(`^user_[A-Za-z0-9_-]+$`)
+var accountKeyRe = regexp.MustCompile("^user_[A-Za-z0-9_-]+$")
 
 // AccountProfile 是当前已登录的 Command Code 账号信息（不含密钥明文）。
 type AccountProfile struct {
@@ -61,29 +53,20 @@ type AccountProfile struct {
 	Source          string `json:"source"` // browser | manual | config
 }
 
-type pendingAccountLogin struct {
-	state     string
-	createdAt int64
-	status    string // pending | ok | error
-	errMsg    string
-	profile   *AccountProfile
-}
-
 type accountFailure struct {
 	count   int
 	resetAt int64
 }
 
 var (
-	accountMu          sync.Mutex
-	accountPending     = map[string]*pendingAccountLogin{}
-	accountProfile     *AccountProfile
-	accountProfileKey  string // profile 对应的 API 密钥（用于判断 config 是否被外部改动）
-	accountRefreshMu   sync.Mutex
-	accountRefreshAt   int64
-	accountRefreshing  bool
-	accountAttemptsMu  sync.Mutex
-	accountAttempts    = map[string]accountFailure{}
+	accountMu         sync.Mutex
+	accountProfile    *AccountProfile
+	accountProfileKey string // profile 对应的 API 密钥（用于判断 config 是否被外部改动）
+	accountRefreshMu  sync.Mutex
+	accountRefreshAt  int64
+	accountRefreshing bool
+	accountAttemptsMu sync.Mutex
+	accountAttempts   = map[string]accountFailure{}
 )
 
 var errWhoamiInvalid = errors.New("api key rejected by command code")
@@ -145,28 +128,6 @@ func randomAccountState() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func pruneAccountPendingLocked(now int64) {
-	for k, p := range accountPending {
-		if now-p.createdAt > accountStateTTLMs {
-			delete(accountPending, k)
-		}
-	}
-	for len(accountPending) > accountMaxPending {
-		oldestKey := ""
-		var oldest int64 = -1
-		for k, p := range accountPending {
-			if oldest < 0 || p.createdAt < oldest {
-				oldest = p.createdAt
-				oldestKey = k
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(accountPending, oldestKey)
-	}
-}
-
 // studioBaseURL 返回 Command Code Studio 的基址（可用 CC_STUDIO_BASE 覆盖，便于测试/私有部署）。
 func studioBaseURL() string {
 	if v := strings.TrimSpace(os.Getenv("CC_STUDIO_BASE")); v != "" {
@@ -179,69 +140,73 @@ func studioBaseURL() string {
 	return "https://commandcode.ai"
 }
 
-// accountCallbackURL 返回给 commandcode.ai 的回调地址。
-// Command Code Studio 只接受 localhost 回调（官方 CLI 也是 http://127.0.0.1:<port>/callback），
-// 因此无论控制台是通过 LAN IP 还是域名访问，回调地址都固定用回环地址 + 本服务监听端口；
-// 路径与官方 CLI 保持一致（/callback），避免 Studio 对回调路径的校验差异。
-func accountCallbackURL(r *http.Request) string {
-	host := strings.ToLower(strings.TrimSpace(r.Host))
-	port := config.Get().Port
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		if isLoopbackHost(h) {
-			// 通过 localhost / 127.0.0.1 / [::1] 访问时沿用请求里的端口（例如反代把 3050 映射成 80），
-			// 主机统一写成 127.0.0.1（与官方 CLI 一致，Studio 一定接受）
-			if n, err2 := strconv.Atoi(p); err2 == nil && n > 0 {
-				port = n
-			}
-		} else if n, err2 := strconv.Atoi(p); err2 == nil && n > 0 {
-			port = n
-		}
-	}
-	if port <= 0 {
-		port = 3050
-	}
-	return fmt.Sprintf("http://127.0.0.1:%d/callback", port)
-}
-
-func isLoopbackHost(h string) bool {
-	h = strings.Trim(h, "[]")
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
-}
-
-// whoamiLookup 用 API 密钥向 Command Code 查询账号信息（GET {apiBase}/v1/whoami，与官方 CLI 一致）。
-func whoamiLookup(apiKey string) (*whoamiUser, error) {
+// whoamiFetch 调 GET {apiBase}/v1/whoami（与官方 CLI 一致）。
+// status=0 表示传输层失败；out 仅在 2xx 且正文可解析为 JSON 时非空。
+func whoamiFetch(apiKey string) (status int, out *whoamiResponse, err error) {
 	cfg := config.Get()
 	ctx, cancel := context.WithTimeout(context.Background(), accountWhoamiTO)
 	defer cancel()
 	headers := map[string]string{
 		"Content-Type":           "application/json",
 		"Accept":                 "application/json",
+		"accept-encoding":        "identity",
 		"Authorization":          "Bearer " + apiKey,
 		"User-Agent":             "cli",
 		"x-command-code-version": upstream.GetCCVersion(),
 		"x-cli-environment":      "production",
 		"x-cli-surface":          "cli",
 	}
-	resp, err := upstream.UpstreamFetch(ctx, "GET", cfg.APIBase+"/v1/whoami", headers, nil)
-	if err != nil {
-		return nil, err
+	resp, rerr := upstream.UpstreamFetch(ctx, "GET", cfg.APIBase+"/v1/whoami", headers, nil)
+	if rerr != nil {
+		return 0, nil, rerr
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.Status == 401 || resp.Status == 403 {
-		return nil, errWhoamiInvalid
-	}
 	if resp.Status < 200 || resp.Status >= 300 {
-		return nil, fmt.Errorf("whoami HTTP %d", resp.Status)
+		return resp.Status, nil, nil
 	}
-	var out whoamiResponse
-	if err := json.Unmarshal(body, &out); err != nil {
+	var parsed whoamiResponse
+	if jerr := json.Unmarshal(body, &parsed); jerr != nil {
+		return resp.Status, nil, jerr
+	}
+	return resp.Status, &parsed, nil
+}
+
+// whoamiLookup 用 API 密钥向 Command Code 查询账号信息（手动绑定用：要求 2xx 且返回可解析的 user）。
+func whoamiLookup(apiKey string) (*whoamiUser, error) {
+	status, out, err := whoamiFetch(apiKey)
+	if status == 0 {
 		return nil, err
 	}
-	if out.User == nil {
+	if status == 401 || status == 403 {
+		return nil, errWhoamiInvalid
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("whoami HTTP %d", status)
+	}
+	if err != nil || out == nil || out.User == nil {
 		return nil, fmt.Errorf("whoami: missing user")
 	}
 	return out.User, nil
+}
+
+// loginWhoami 用于浏览器登录回调后的密钥校验：与参考实现一致，任何 2xx 都视为有效
+// （用户名解析失败不影响绑定，只影响展示）。401/403 → errWhoamiInvalid；其它非 2xx / 传输失败 → error。
+func loginWhoami(apiKey string) (*whoamiUser, error) {
+	status, out, err := whoamiFetch(apiKey)
+	if status == 0 {
+		return nil, err
+	}
+	if status == 401 || status == 403 {
+		return nil, errWhoamiInvalid
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("whoami HTTP %d", status)
+	}
+	if out != nil && out.User != nil {
+		return out.User, nil
+	}
+	return &whoamiUser{}, nil
 }
 
 func setAccountProfile(key string, p *AccountProfile) {
@@ -285,6 +250,7 @@ func triggerAccountRefresh(key string) {
 }
 
 // AccountSummary 返回当前 Command Code 账号状态（给 overview / /admin/api/account 用，不含密钥）。
+// 套餐与额度信息只读 internal/account 的缓存，不触发网络请求（overview 每秒都会调用）。
 func AccountSummary() map[string]any {
 	key := config.Get().APIKey
 	if key == "" {
@@ -294,14 +260,37 @@ func AccountSummary() map[string]any {
 	p := accountProfile
 	match := p != nil && accountProfileKey == key
 	accountMu.Unlock()
+	out := map[string]any{}
 	if !match {
 		triggerAccountRefresh(key)
-		return map[string]any{"loggedIn": true, "keyMask": maskAccountKey(key), "source": "config"}
+		out = map[string]any{"loggedIn": true, "keyMask": maskAccountKey(key), "source": "config"}
+	} else {
+		out = map[string]any{
+			"loggedIn": true, "userId": p.UserID, "userName": p.UserName, "keyName": p.KeyName,
+			"keyMask": p.KeyMask, "source": p.Source, "authenticatedAt": p.AuthenticatedAt,
+		}
 	}
-	return map[string]any{
-		"loggedIn": true, "userId": p.UserID, "userName": p.UserName, "keyName": p.KeyName,
-		"keyMask": p.KeyMask, "source": p.Source, "authenticatedAt": p.AuthenticatedAt,
+	if f, ok := account.Cached(key); ok {
+		if f.Account != nil {
+			if _, has := out["userName"]; !has {
+				out["userName"] = firstNonEmpty(f.Account.UserName, f.Account.Name)
+				out["userId"] = f.Account.ID
+			}
+		}
+		if f.Plan != nil {
+			out["planName"] = f.Plan.Name
+			out["planTier"] = f.Plan.Tier
+			out["planStatus"] = f.Plan.Status
+		}
+		if f.Credits != nil {
+			out["credits"] = map[string]any{
+				"monthlyCredits": f.Credits.Monthly, "monthlyReported": f.Credits.MonthlyReported,
+				"purchasedCredits": f.Credits.Purchased, "freeCredits": f.Credits.Free,
+				"fiveHour": f.Credits.FiveHour, "weekly": f.Credits.Weekly,
+			}
+		}
 	}
+	return out
 }
 
 func accountRateLimited(ip string) bool {
@@ -332,49 +321,60 @@ func clearAccountFailures(ip string) {
 	accountAttemptsMu.Unlock()
 }
 
-// handleAccountStart POST /admin/api/account/start（需认证）：生成 state 与官方登录地址。
+// handleAccountStart POST /admin/api/account/start（需认证）：发起浏览器授权登录，返回 state 与授权地址。
 func handleAccountStart(w http.ResponseWriter, r *http.Request) {
 	if !SameOrigin(r) {
 		httpx.SendJSON(w, 403, map[string]any{"error": "跨站请求被拒绝"})
 		return
 	}
-	now := time.Now().UnixMilli()
-	state := randomAccountState()
-	callback := accountCallbackURL(r)
-	authURL := studioBaseURL() + "/studio/auth/cli?callback=" + url.QueryEscape(callback) + "&state=" + url.QueryEscape(state) + "&mode=redirect"
-	accountMu.Lock()
-	pruneAccountPendingLocked(now)
-	accountPending[state] = &pendingAccountLogin{state: state, createdAt: now, status: "pending"}
-	accountMu.Unlock()
-	httpx.SendJSON(w, 200, map[string]any{"state": state, "authUrl": authURL, "expiresInMs": accountStateTTLMs})
-}
-
-// handleAccountStatus GET /admin/api/account/status?state=…（需认证）：「账号」页轮询结果。
-func handleAccountStatus(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	now := time.Now().UnixMilli()
-	accountMu.Lock()
-	pruneAccountPendingLocked(now)
-	p := accountPending[state]
-	resp := map[string]any{"status": "expired"}
-	if p != nil {
-		switch p.status {
-		case "ok":
-			u := map[string]any{}
-			if p.profile != nil {
-				u = map[string]any{"userId": p.profile.UserID, "userName": p.profile.UserName, "keyName": p.profile.KeyName, "keyMask": p.profile.KeyMask}
-			}
-			resp = map[string]any{"status": "ok", "user": u}
-		case "error":
-			resp = map[string]any{"status": "error", "error": p.errMsg}
-		default:
-			resp = map[string]any{"status": "pending"}
-		}
+	payload, status, errMsg := startLoginAttempt()
+	if payload == nil {
+		httpx.SendJSON(w, status, map[string]any{"error": errMsg})
+		return
 	}
-	accountMu.Unlock()
-	httpx.SendJSON(w, 200, resp)
+	httpx.SendJSON(w, 200, payload)
 }
 
+// handleAccountDetails GET /admin/api/account/details?refresh=1（需认证）：账号身份 / 套餐 / 额度 / 用量。
+func handleAccountDetails(w http.ResponseWriter, r *http.Request) {
+	key := config.Get().APIKey
+	if key == "" {
+		httpx.SendJSON(w, 200, map[string]any{"loggedIn": false})
+		return
+	}
+	force := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	facts, _ := account.FactsFor(ctx, key, force)
+	b, err := json.Marshal(facts)
+	if err != nil {
+		httpx.SendJSON(w, 500, map[string]any{"error": "账号详情序列化失败"})
+		return
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		out = map[string]any{}
+	}
+	out["loggedIn"] = true
+	out["binding"] = map[string]any{
+		"keyMask": maskAccountKey(key),
+	}
+	accountMu.Lock()
+	p := accountProfile
+	match := p != nil && accountProfileKey == key
+	accountMu.Unlock()
+	if match {
+		out["binding"] = map[string]any{
+			"keyMask": p.KeyMask, "keyName": p.KeyName, "source": p.Source, "authenticatedAt": p.AuthenticatedAt,
+			"userName": p.UserName, "userId": p.UserID,
+		}
+	} else {
+		out["binding"] = map[string]any{"keyMask": maskAccountKey(key), "source": "config"}
+	}
+	httpx.SendJSON(w, 200, out)
+}
+
+// renderAccountPage 渲染浏览器回调页（成功 / 失败）。
 func renderAccountPage(w http.ResponseWriter, status int, title, message string, ok bool, state string) {
 	icon := "!"
 	cls := "err"
@@ -424,143 +424,14 @@ a{display:inline-block;color:#1677ff;font-size:13px;text-decoration:none}a:hover
 </body></html>`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, page)
 }
 
 // HandleAccountCallback 供根路径 /callback 调用（与官方 CLI 相同的回调路径）。
-func HandleAccountCallback(w http.ResponseWriter, r *http.Request) { handleAccountCallback(w, r) }
-
-// handleAccountCallback 处理 commandcode.ai 的回跳：兼容 GET 查询参数（旧式重定向）、
-// POST application/json（Studio 非 redirect 模式 fetch 回调）与
-// POST application/x-www-form-urlencoded（Studio mode=redirect 的表单提交，即官方 CLI 当前使用的路径）。
-func handleAccountCallback(w http.ResponseWriter, r *http.Request) {
-	var q url.Values
-	isJSON := false
-	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-		q = r.URL.Query()
-	case http.MethodPost:
-		ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
-		switch ct {
-		case "application/json":
-			isJSON = true
-			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-			if err != nil {
-				httpx.SendJSON(w, 400, map[string]any{"error": "无法读取请求体"})
-				return
-			}
-			var m map[string]any
-			if err := json.Unmarshal(body, &m); err != nil {
-				httpx.SendJSON(w, 400, map[string]any{"error": "需要 JSON 对象"})
-				return
-			}
-			q = url.Values{}
-			for k, v := range m {
-				if s, ok := v.(string); ok {
-					q.Set(k, s)
-				}
-			}
-		default:
-			if err := r.ParseForm(); err != nil {
-				httpx.SendJSON(w, 400, map[string]any{"error": "无法解析表单"})
-				return
-			}
-			q = r.PostForm
-		}
-	default:
-		w.Header().Set("Allow", "GET, POST")
-		httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
-		return
-	}
-	state := q.Get("state")
-	now := time.Now().UnixMilli()
-	accountMu.Lock()
-	pruneAccountPendingLocked(now)
-	p := accountPending[state]
-	accountMu.Unlock()
-	respond := func(status int, title, message string, ok bool, st string) {
-		if isJSON {
-			if ok {
-				httpx.SendJSON(w, status, map[string]any{"ok": true})
-			} else {
-				httpx.SendJSON(w, status, map[string]any{"ok": false, "error": message})
-			}
-			return
-		}
-		renderAccountPage(w, status, title, message, ok, st)
-	}
-	if state == "" || p == nil {
-		respond(400, "登录请求已失效", "请返回控制台「账号」页，重新发起 Command Code 账号绑定。", false, "")
-		return
-	}
-	if errCode := q.Get("error"); errCode != "" {
-		msg := q.Get("error_description")
-		if msg == "" {
-			msg = errCode
-		}
-		if errCode == "access_denied" {
-			msg = "已取消授权。"
-		}
-		accountMu.Lock()
-		p.status = "error"
-		p.errMsg = msg
-		accountMu.Unlock()
-		respond(200, "登录未完成", msg, false, "")
-		return
-	}
-	apiKey := sanitizeAccountKey(q.Get("apiKey"))
-	if apiKey == "" {
-		accountMu.Lock()
-		p.status = "error"
-		p.errMsg = "回调参数缺失，请重新登录。"
-		accountMu.Unlock()
-		respond(400, "登录失败", "回调参数缺失或 API 密钥格式不正确，请返回控制台重试。", false, "")
-		return
-	}
-	userID := strings.TrimSpace(q.Get("userId"))
-	userName := strings.TrimSpace(q.Get("userName"))
-	keyName := strings.TrimSpace(q.Get("keyName"))
-	if user, err := whoamiLookup(apiKey); err == nil && user != nil {
-		if userName == "" {
-			userName = firstNonEmpty(user.UserName, user.Name, user.Email)
-		}
-		if userID == "" {
-			userID = user.ID
-		}
-	} else if errors.Is(err, errWhoamiInvalid) {
-		accountMu.Lock()
-		p.status = "error"
-		p.errMsg = "Command Code 拒绝了该 API 密钥。"
-		accountMu.Unlock()
-		respond(401, "登录失败", "Command Code 拒绝了该 API 密钥，请返回控制台重试。", false, "")
-		return
-	}
-	if err := config.SetAPIKey(apiKey); err != nil {
-		accountMu.Lock()
-		p.status = "error"
-		p.errMsg = "保存 API 密钥失败。"
-		accountMu.Unlock()
-		respond(500, "登录失败", "保存 API 密钥失败，请检查 config.json 是否可写。", false, "")
-		return
-	}
-	profile := &AccountProfile{
-		UserID: userID, UserName: userName, KeyName: keyName, KeyMask: maskAccountKey(apiKey),
-		AuthenticatedAt: time.Now().UTC().Format(time.RFC3339), Source: "browser",
-	}
-	setAccountProfile(apiKey, profile)
-	accountMu.Lock()
-	p.status = "ok"
-	p.profile = profile
-	accountMu.Unlock()
-	logging.Log("info", "Command Code account linked", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "browser"})
-	who := "Command Code 账号"
-	if userName != "" {
-		who = "Command Code 账号 " + userName
-	}
-	respond(200, "账号已绑定", "已绑定 "+who+"，可以关闭此窗口返回控制台。", true, state)
-}
+func HandleAccountCallback(w http.ResponseWriter, r *http.Request) { ServeCallback(w, r) }
 
 // handleAccountToken POST /admin/api/account/token {apiKey}（需认证）：粘贴 API 密钥绑定账号。
 func handleAccountToken(w http.ResponseWriter, r *http.Request) {
@@ -609,6 +480,7 @@ func handleAccountToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccountProfile(key, profile)
+	account.Invalidate()
 	logging.Log("info", "Command Code account linked", map[string]any{"userName": userName, "keyMask": profile.KeyMask, "source": "manual"})
 	httpx.SendJSON(w, 200, map[string]any{"ok": true, "user": map[string]any{"userId": profile.UserID, "userName": profile.UserName, "keyMask": profile.KeyMask}})
 }
@@ -620,6 +492,7 @@ func handleAccountUnlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccountProfile("", nil)
+	account.Invalidate()
 	logging.Log("info", "Command Code account unlinked", nil)
 	httpx.SendJSON(w, 200, map[string]any{"ok": true})
 }

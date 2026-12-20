@@ -170,8 +170,9 @@ func route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Command Code 账号绑定回调（与官方 CLI 相同的 /callback 路径，凭一次性 state 校验）
-	if path == "/callback" {
+	// Command Code 账号绑定回调（与官方 CLI 相同的 /callback 路径，凭一次性 state 校验；
+	// /callback/complete 是表单导航完成后的结果页，与官方 CLI 的落地页路径一致）
+	if path == "/callback" || path == "/callback/complete" {
 		admin.HandleAccountCallback(w, r)
 		return
 	}

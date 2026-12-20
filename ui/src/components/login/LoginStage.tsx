@@ -72,7 +72,7 @@ const LoginStageView: React.FC<{
     setError('');
     try {
       await api.login(v);
-      const ok = await api.session().catch(() => ({ authenticated: false }));
+      const ok = await api.session().catch((): { authenticated: boolean; version?: string } => ({ authenticated: false }));
       if (!ok.authenticated) { setLoading(false); showError('令牌不正确。'); return; }
       setInitialState((s) => ({ ...(s || {}), currentUser: { authenticated: true, version: ok.version } }));
       const urlParams = new URL(window.location.href).searchParams;

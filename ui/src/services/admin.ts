@@ -62,13 +62,52 @@ export interface AccountSummary {
   keyMask?: string;
   source?: string;
   authenticatedAt?: string;
+  planName?: string;
+  planTier?: string;
+  planStatus?: string;
 }
 
-export interface AccountStartResult { state: string; authUrl: string; expiresInMs: number }
+export interface AccountStartResult {
+  state: string; authUrl: string; expiresInMs: number;
+  callbackPort?: number; callbackHost?: string; scope?: string; callbackUrl?: string;
+}
 export interface AccountStatusResult {
   status: 'pending' | 'ok' | 'error' | 'expired';
+  errCode?: string;
   error?: string;
+  expiresAt?: number;
   user?: { userId?: string; userName?: string; keyName?: string; keyMask?: string };
+}
+
+export interface AccountWindow { used: number; cap: number; exceeded: boolean; resetAt: number }
+
+export interface AccountCredits {
+  monthlyCredits: number; purchasedCredits: number; freeCredits: number;
+  monthlyReported: boolean; purchasedReported: boolean; freeReported?: boolean;
+  fiveHour?: AccountWindow; weekly?: AccountWindow;
+}
+
+export interface AccountPlan {
+  planId: string; name: string; tier: string; tierWeight: number;
+  status?: string; monthlyCredits: number | null;
+  currentPeriodStart?: number; currentPeriodEnd?: number; source?: string;
+}
+
+export interface AccountUsage {
+  totalCount: number; totalCost: number; successRate: number; completedCount: number; failedCount: number;
+  totalTokensIn: number; totalTokensOut: number; totalCredits: number; periodBasis: string; periodStart?: number;
+}
+
+export interface AccountDetails {
+  loggedIn: boolean; fetchedAt?: number;
+  binding?: { keyMask?: string; keyName?: string; source?: string; authenticatedAt?: string; userName?: string; userId?: string };
+  account?: { id: string; name: string; userName: string; orgId?: string };
+  plan?: AccountPlan;
+  credits?: AccountCredits;
+  usage?: AccountUsage;
+  todayUsage?: AccountUsage;
+  failures?: string[];
+  blocked?: string;
 }
 
 export interface LogEntry { seq: number; ts: string; level: string; msg: string; data?: unknown }
@@ -95,11 +134,25 @@ export interface ConfigUpdateResult {
   restartRequired: string[]; fingerprintChanged: boolean;
 }
 
+export interface ModelPlanInfo {
+  planId?: string; name?: string; tier?: string; tierWeight?: number; status?: string;
+  monthlyCredits?: number | null; currentPeriodStart?: number; currentPeriodEnd?: number;
+  source?: string; detected?: boolean; onDemand?: boolean;
+}
+
+export interface ModelTierInfo { key: string; label: string }
+
+export interface AnnotatedModel {
+  id: string; name: string; tier?: string; tierLabel?: string; tierKnown?: boolean; free?: boolean; available?: boolean;
+}
+
 export interface ModelsPayload {
-  source: 'provider' | 'builtin' | 'cache';
+  source: 'provider' | 'builtin' | 'cache' | 'builtin-off';
   version: string | null; fetchedAt: number | null; refreshIntervalMs: number;
   useProviderModels: boolean; error: string | null;
-  models: { id: string; name: string }[];
+  usePlanFilter?: boolean; plan?: ModelPlanInfo; tiers?: ModelTierInfo[];
+  counts?: { total: number; available: number; unknown: number };
+  models: AnnotatedModel[];
 }
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -132,6 +185,8 @@ export const api = {
   // Command Code 账号绑定（控制台内「账号」页使用，需已登录控制台）
   accountStart: () => req<AccountStartResult>('POST', '/admin/api/account/start', {}),
   accountStatus: (state: string) => req<AccountStatusResult>('GET', `/admin/api/account/status?state=${encodeURIComponent(state)}`),
+  accountCancel: (state: string) => req<{ ok: true }>('POST', '/admin/api/account/cancel', { state }),
+  accountDetails: (refresh = false) => req<AccountDetails>('GET', '/admin/api/account/details' + (refresh ? '?refresh=1' : '')),
   accountToken: (apiKey: string) => req<{ ok: true; user: { userId?: string; userName?: string; keyMask?: string } }>('POST', '/admin/api/account/token', { apiKey }),
   account: () => req<AccountSummary>('GET', '/admin/api/account'),
   accountUnlink: () => req<{ ok: true }>('DELETE', '/admin/api/account'),
@@ -144,7 +199,12 @@ export const api = {
   request: (id: string) => req<RequestRecord>('GET', `/admin/api/requests/${id}`),
   keys: () => req<{ items: KeyState[]; maxInflight: number }>('GET', '/admin/api/keys'),
   resetKey: (hash: string) => req<{ ok: true }>('DELETE', `/admin/api/keys/${hash}`),
-  models: () => req<ModelsPayload>('GET', '/admin/api/models'),
+  models: (opts: { plan?: string; available?: boolean } = {}) => {
+    const p = new URLSearchParams();
+    if (opts.plan && opts.plan !== 'all') p.set('plan', opts.plan);
+    if (opts.available) p.set('available', '1');
+    return req<ModelsPayload>('GET', '/admin/api/models' + (p.toString() ? '?' + p : ''));
+  },
   refreshModels: () => req<{ ok: boolean; error: string | null; source: string; version: string | null; fetchedAt: number | null; count: number }>('POST', '/admin/api/models/refresh'),
   config: () => req<ConfigSnapshot>('GET', '/admin/api/config'),
   saveConfig: (patch: Record<string, unknown>) => req<ConfigUpdateResult>('PUT', '/admin/api/config', patch),

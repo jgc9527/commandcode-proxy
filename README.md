@@ -115,6 +115,9 @@ ccp-console/
 | `deviceProjectDir` | `CC_DEVICE_PROJECT_DIR` | `""` | 伪造项目目录（slug 同源） |
 | `logLevel` / `logFile` | — / `LOG_FILE` | `info` / `""` | 日志级别（环与文件都按它过滤） |
 | `useProviderModels` / `modelRefreshIntervalMs` | `CC_USE_PROVIDER_MODELS` | `true` / `300000` | 模型目录 |
+| `modelPlanFilter` | `CC_MODEL_PLAN_FILTER` | `false` | 开启后 `GET /v1/models` 只返回当前套餐可用的模型（未知套餐/未知模型一律 fail-open） |
+| `modelPlanOverride` | `CC_MODEL_PLAN_OVERRIDE` | `""` | 手动指定当前套餐（`go` / `goat` / `pro` / `provider` / `max`；空 = 按账号订阅自动识别） |
+| `modelPlanOverrides` | — | `{}` | 逐模型覆盖：`模型ID → go/goat/pro/provider/max/hidden`（在「模型」页的「模型列表配置」编辑） |
 | `cliVersion` / `cliVersionRefreshMs` / `cliVersionUrl` | `CC_VERSION` / `CC_VERSION_REFRESH_MS` / `CC_VERSION_URL` | `""` / 24h / npm | CLI 版本跟随 |
 | `adminToken` | `CC_ADMIN_TOKEN` | 首次自动生成 | 控制台管理令牌 |
 | `apiKey` | — | `""` | 在控制台「账号」页绑定的 Command Code 账号密钥（请求未带 `Authorization`/`x-api-key` 时兜底；不在界面回显明文） |
@@ -125,15 +128,17 @@ ccp-console/
 
 - `POST /admin/api/session {token}` → 200 + `Set-Cookie: ccp_session=…; HttpOnly; SameSite=Strict`；错误 401「令牌不正确。」；按 IP 限速（10 次/分钟）
 - `GET/DELETE /admin/api/session`
-- `POST /admin/api/account/start` → `{state, authUrl}`（需登录）：生成一次性 state 与 Command Code 授权地址（浏览器打开 `commandcode.ai/studio/auth/cli`，授权后 Studio 把密钥回传到本机回环 `/callback`，校验 state 后写入 `config.json` 的 `apiKey`；回调不签发控制台会话）
-- `GET/POST /callback`（回调地址，无需认证，凭一次性 state 校验）：接收 Studio 的表单 POST / JSON POST / GET 重定向回传；`/admin/api/account/callback` 同样兼容
-- `GET /admin/api/account/status?state=…`（需登录）→ `pending | ok | error | expired`（「账号」页轮询）
+- `POST /admin/api/account/start`（需登录）→ `{state, authUrl, expiresInMs, callbackPort, callbackHost, scope, callbackUrl}`：在 `127.0.0.1` 上绑定一个**独立的临时回环监听器**（端口从 5959 起探测 10 个）并生成一次性 state 与授权地址 `{studio}/studio/auth/cli?callback=http://127.0.0.1:<callbackPort>/callback&state=<state>`；授权后 Studio 把密钥回传到该监听器，校验 state → `/v1/whoami` 校验密钥 → 写入 `config.json` 的 `apiKey`；回调不签发控制台会话
+- `GET/POST /callback` 与 `/callback/complete`（独立回环监听器地址；控制台监听器上的同名路由为兼容入口）：`OPTIONS` 预检 204（CORS 白名单回显 + `Access-Control-Allow-Private-Network`）；`POST` 接受 `application/json`（fetch，回 `{success:true}`）与 `application/x-www-form-urlencoded`（表单导航，回 HTML 结果页）；`GET` 兼容旧式查询参数重定向；10KB 体积上限（413）、415、410（已消费/已失效）、403（state 不符，两条分支都校验）
+- `GET /admin/api/account/status?state=…`（需登录）→ `pending | ok | error | expired`，并带 `errCode`（`cancelled | denied | timeout | invalid-key | network | unavailable | error`）、`error` 文案、`expiresAt`（「账号」页每秒轮询；总期限 120s）
+- `POST /admin/api/account/cancel {state}`（需登录）→ 取消当前登录并关闭回环监听
+- `GET /admin/api/account/details[?refresh=1]`（需登录）→ 账号详情：`binding`（密钥掩码/绑定方式/时间）、`account`（whoami 身份 + orgId）、`plan`（订阅 planId/展示名/层级/权重/账期）、`credits`（月额度余额/已购/赠送/5 小时窗口/每周窗口，未上报字段以 `*Reported:false` 表达）、`usage`（账期用量）、`todayUsage`（本地零点起，仅当服务端回显的 `periodStart` 与请求起点一致才采纳）、`failures`、`blocked`（五个端点全失败时归类 `invalid-key | service-unavailable | invalid-response | network`）。成功结果缓存 30s，`usage/summary` 不进缓存；`refresh=1` 强制回源
 - `POST /admin/api/account/token {apiKey}`（需登录）→ 用 `GET {apiBase}/v1/whoami` 校验后保存（手动粘贴 API 密钥）
 - `GET/DELETE /admin/api/account` → 当前已绑定的 Command Code 账号摘要（不含密钥）/ 解除绑定
 - `GET /admin/api/overview` · `GET /admin/api/events`（SSE：`metrics` 1s / `request` / `log`）
 - `GET /admin/api/requests[?protocol=&outcome=&model=&q=&limit=&before=]` · `GET /admin/api/requests/:id`
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
-- `GET /admin/api/models` · `POST /admin/api/models/refresh`
+- `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
@@ -145,10 +150,30 @@ ccp-console/
 
 **Command Code 账号绑定**在登录后的控制台侧边栏「账号」页（`/ui/account`）中，与控制台登录相互独立：
 
-1. **浏览器授权**：点击「使用 Command Code 账号登录」→ 新窗口打开 `commandcode.ai/studio/auth/cli`（与官方 CLI `cmd login` 同一授权入口）→ 授权后 Studio 把密钥回传到本机回环 `/callback`（Command Code 只接受 localhost 回调，因此需在运行本服务的机器上用 `localhost` / `127.0.0.1` 打开控制台）→ 自动返回并绑定。
+1. **浏览器授权**（回调契约对齐官方 CLI `command-code@1.100.1` 与 `@mars-sea/dsh-commandcode-provider@0.21.4`）：点击「使用 Command Code 账号登录」→ 宿主机/控制台在 `127.0.0.1` 上为这次登录临时起一个回调服务（端口从 5959 起依次探测 10 个，不占用控制台端口）→ 新窗口打开 `commandcode.ai/studio/auth/cli?callback=http://127.0.0.1:<port>/callback&state=<一次性state>` → 授权后 Studio 把 `{apiKey,state,userId,userName,keyName}` 回传到该回环地址 → 校验 state → `GET {apiBase}/v1/whoami` 校验密钥 → 写入 `config.json` 并关闭监听。「账号」页每秒轮询状态；取消、拒绝、超时（120s）、密钥无效、网络失败分别有独立 `errCode` 与文案。
 2. **粘贴 API 密钥**：在 `commandcode.ai/studio` 创建 `user_` 开头的密钥后粘贴，经 `/v1/whoami` 校验后保存。
 
 绑定后的账号密钥保存在本机 `config.json` 的 `apiKey`，仅在代理请求未携带 `Authorization` / `x-api-key` 时作为兜底（请求头里的密钥始终优先）；可随时在「账号」页解除绑定。
+
+**部署注意**：浏览器授权要求浏览器与控制台在同一台机器上（Command Code 只接受本机回环回调）。控制台在容器里或只通过远端访问时：把回环端口发布出来，或设置 `CC_LOGIN_CALLBACK_SCOPE=console` 让回调地址退回控制台自身端口（此时仍需把控制台端口映射到宿主 `127.0.0.1`）；否则请用「粘贴 API 密钥」。以下环境变量只影响登录回调，均有默认值：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CC_LOGIN_PORT_START` | `5959` | 回环回调起始端口；`0` = 交给内核分配 |
+| `CC_LOGIN_PORT_ATTEMPTS` | `10` | 从起始端口起依次尝试的个数 |
+| `CC_LOGIN_TIMEOUT_MS` | `120000` | 单次登录总期限（含 whoami 校验与落盘） |
+| `CC_LOGIN_CALLBACK_SCOPE` | `loopback` | `loopback` = 独立回环监听器；`console` = 回调挂在控制台监听器的 `/callback` 上 |
+| `CC_LOGIN_CALLBACK_HOST` | `127.0.0.1` | 授权地址里回调 URL 的主机名（监听始终在 `127.0.0.1`） |
+| `CC_STUDIO_BASE` | 按 apiBase 推导 | Studio 基址（测试/私有部署覆盖） |
+
+## 账号详情与套餐化模型列表
+
+「账号」页顶部是账号详情卡（可折叠）：状态点 +「默认账户」+ 账号 ID + 套餐 Tag + 「…」菜单（刷新 / 复制账号 ID / 解除绑定）；告警区（登录失败、密钥失效、部分端点不可用）；左「月额度剩余 · 账期区间」+ 余额 +「已购 · 赠送」；右「今日花费」/「本账期」分段 + 花费 / token / 请求数 · 成功率 · 入出；底部「5 小时窗口」「每周窗口」进度条（超限变红、显示重置时间）；展开区保留密钥与绑定信息。数据来自 `GET /v1/whoami`、`/v1/billing/credits`、`/v1/billing/subscriptions`、两次 `/v1/usage/summary`（账期 + 本地零点起今日）。
+
+模型目录按套餐区分：内置快照（114 个模型 → 最低可用套餐 `Go < GOAT < Pro < Provider < Max`，来源同参考实现 `KNOWN_PLANS`）标注每个模型，当前套餐由订阅 `planId` 前缀识别（`individual-go` / `individual-go-v1` / `individual-goat` / `individual-pro` / `individual-pro-v1` / `individual-provider` / `individual-max` / `individual-ultra` / `teams-pro`）。判定规则全部 fail-open：未知套餐、未知模型、接口失败都按可用处理；已购或赠送余额 > 0 时放开全部模型（与服务端最终裁决一致）。
+
+- 「模型」页：套餐卡（名称 / 来源 / 可用数）、「全部 / 当前套餐可用」切换、每行「最低套餐」Tag 与「可用 / 套餐外 / 免费 / 未收录」状态、「模型列表配置」抽屉（`modelPlanFilter`、`modelPlanOverride`、`modelPlanOverrides` 覆盖表）。
+- `GET /v1/models`：默认输出完整目录（条目新增 `tier` / `tierLabel` / `free` 字段，旧字段不变）；`modelPlanFilter=true` 且能识别当前套餐时只输出可用模型；请求自带 API 密钥时按该密钥对应的套餐（无法识别则不缓存过滤，异步预热后生效）。
 
 ## 构建
 
@@ -156,7 +181,7 @@ ccp-console/
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（185 个测试，启动 Go 二进制 + loopback mock 上游）
+npm test             # node --test test/*.test.mjs（196 个测试，启动 Go 二进制 + loopback mock 上游）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```

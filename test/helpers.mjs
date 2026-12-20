@@ -114,6 +114,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
       CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
       CC_VERSION_REFRESH_MS: '0',        // 不访问 npm registry（版本刷新测试自行覆盖）
+      CC_LOGIN_PORT_START: '0',           // 账号登录回环回调：交给内核分配，避免并行测试抢占 5959
       CCP_ROOT: workdir,
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -6,7 +6,7 @@ import { api, type ConfigSnapshot } from '@/services/admin';
 type FieldDef = {
   key: string; label: string; desc: string; tab: string;
   kind: 'string' | 'int' | 'number' | 'bool' | 'enum';
-  unit?: string; options?: string[];
+  unit?: string; options?: string[]; labels?: Record<string, string>;
   secret?: boolean; hint?: string; wide?: boolean;
 };
 const F: FieldDef[] = [
@@ -34,6 +34,8 @@ const F: FieldDef[] = [
   { key: 'deviceProjectDir', label: '伪造项目目录', desc: '与 x-project-slug 同源；留空使用内置值。', tab: 'device', kind: 'string', wide: true },
   { key: 'useProviderModels', label: '动态模型列表', desc: '从 Provider API 拉取目录；关闭或失败时使用内置列表。', tab: 'models', kind: 'bool' },
   { key: 'modelRefreshIntervalMs', label: '刷新间隔', desc: '目录缓存有效期。', tab: 'models', kind: 'int', unit: 'ms' },
+  { key: 'modelPlanFilter', label: '按套餐过滤模型', desc: '开启后 GET /v1/models 只返回当前套餐可用的模型；关闭时返回完整目录（未知套餐/未知模型始终可用）。', tab: 'models', kind: 'bool' },
+  { key: 'modelPlanOverride', label: '手动指定套餐', desc: '留空按订阅自动识别；逐模型的「最低套餐 / 隐藏」覆盖在「模型」页的模型列表配置中编辑（modelPlanOverrides）。', tab: 'models', kind: 'enum', options: ['', 'go', 'goat', 'pro', 'provider', 'max'], labels: { '': '自动（按订阅识别）', go: 'Go', goat: 'GOAT', pro: 'Pro', provider: 'Provider', max: 'Max' } },
   { key: 'logLevel', label: '日志级别', desc: '低于该级别的日志不进入环形缓冲，也不写入 logFile。', tab: 'log', kind: 'enum', options: ['debug', 'info', 'warn', 'error'] },
   { key: 'logFile', label: '日志文件', desc: '同步追加写入，高负载下建议留空并收集 stdout。', tab: 'log', kind: 'string', wide: true },
 ];
@@ -119,7 +121,7 @@ export default function SettingsPage() {
     const isSaltMasked = isSalt && typeof val === 'string' && val.startsWith('••');
     let ctl: React.ReactNode;
     if (f.kind === 'bool') ctl = <Switch checked={!!val} disabled={locked} onChange={(c) => set(c)} />;
-    else if (f.kind === 'enum') ctl = <Select value={val as string} disabled={locked} options={(f.options || []).map((o) => ({ label: o, value: o }))} onChange={(v) => set(v)} style={{ width: 280 }} />;
+    else if (f.kind === 'enum') ctl = <Select value={val as string} disabled={locked} options={(f.options || []).map((o) => ({ label: f.labels?.[o] ?? o, value: o }))} onChange={(v) => set(v)} style={{ width: 280 }} />;
     else if (f.kind === 'int' || f.kind === 'number') ctl = <InputNumber value={val as number} disabled={locked} onChange={(v) => set(v)} style={{ width: 180 }} />;
     else if (f.secret) {
       if (isSalt) {
@@ -173,6 +175,6 @@ export default function SettingsPage() {
 }
 
 function envNameOf(key: string): string {
-  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
   return m[key] || key;
 }

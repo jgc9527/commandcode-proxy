@@ -12,9 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"ccp-console/internal/account"
 	"ccp-console/internal/config"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/plan"
 	"ccp-console/internal/upstream"
 	"ccp-console/internal/util"
 )
@@ -197,15 +199,83 @@ func RefreshModelsNow(apiKey string) []Model {
 	return FetchModels(apiKey)
 }
 
+// AnnotatedModel 是带套餐标注的模型条目（/admin/api/models 与 /v1/models 复用）。
+type AnnotatedModel struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Tier      string `json:"tier,omitempty"`
+	TierLabel string `json:"tierLabel,omitempty"`
+	TierKnown bool   `json:"tierKnown"`
+	Free      bool   `json:"free"`
+	Available bool   `json:"available"`
+}
+
+// AnnotateModels 为模型目录补上「最低套餐 / 是否免费 / 当前套餐是否可用」标注。
+// 未知模型 fail-open（Available=true, TierKnown=false）；覆盖表里的 hidden 模型 Available=false。
+func AnnotateModels(models []Model, access plan.Access) []AnnotatedModel {
+	out := make([]AnnotatedModel, 0, len(models))
+	for _, m := range models {
+		tier, known, hidden := plan.ModelTier(m.ID, access.Overrides)
+		a := AnnotatedModel{ID: m.ID, Name: m.Name, TierKnown: known, Free: plan.IsFree(m.ID), Available: access.Allowed(m.ID)}
+		if known {
+			a.Tier = tier
+			a.TierLabel = plan.Label(tier)
+		}
+		if hidden {
+			a.Available = false
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// PlanAccessFor 返回当前生效的套餐权限：手动覆盖优先，其次读 internal/account 的只读缓存。
+// 没有缓存时返回 Unknown（fail-open），并由调用方决定是否异步 Warm。
+func PlanAccessFor(cfg *config.Config, apiKey string) plan.Access {
+	overrides := cfg.ModelPlanOverrides
+	if cfg.ModelPlanOverride != "" {
+		if w, ok := plan.Weight(cfg.ModelPlanOverride); ok {
+			return plan.Access{Known: true, Weight: w, Overrides: overrides}
+		}
+	}
+	if apiKey != "" {
+		if f, ok := account.Cached(apiKey); ok {
+			return f.Access(overrides)
+		}
+	}
+	return plan.Access{Overrides: overrides}
+}
+
 // Models 是 GET /v1/models 的 handler。
+// 默认输出完整目录；config.modelPlanFilter 开启且能识别当前套餐时，只输出该套餐可用模型（未知一律 fail-open）。
 func Models(w http.ResponseWriter, r *http.Request) {
 	c := NewCtx(w, r)
 	apiKey := httpx.GetAPIKeyOrConfig(r.Header)
 	models := FetchModels(apiKey)
+	cfg := config.Get()
+	var access plan.Access
+	if cfg.ModelPlanFilter && apiKey != "" {
+		access = PlanAccessFor(cfg, apiKey)
+		if !access.Known && cfg.ModelPlanOverride == "" {
+			// 首次请求不等待网络：异步预热，本次 fail-open。
+			account.Warm(apiKey)
+		}
+	}
 	now := util.NowUnix()
 	data := make([]any, 0, len(models))
 	for _, m := range models {
-		data = append(data, map[string]any{"id": m.ID, "object": "model", "created": now, "owned_by": "command-code"})
+		if cfg.ModelPlanFilter && access.Known && !access.Allowed(m.ID) {
+			continue
+		}
+		item := map[string]any{"id": m.ID, "object": "model", "created": now, "owned_by": "command-code"}
+		if tier, known, _ := plan.ModelTier(m.ID, cfg.ModelPlanOverrides); known {
+			item["tier"] = tier
+			item["tierLabel"] = plan.Label(tier)
+		}
+		if plan.IsFree(m.ID) {
+			item["free"] = true
+		}
+		data = append(data, item)
 	}
 	c.SendJSON(200, map[string]any{"object": "list", "data": data})
 }

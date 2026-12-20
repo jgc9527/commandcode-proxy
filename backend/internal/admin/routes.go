@@ -14,8 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ccp-console/internal/account"
 	"ccp-console/internal/config"
 	"ccp-console/internal/handlers"
+	"ccp-console/internal/plan"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/keystore"
 	"ccp-console/internal/logging"
@@ -176,7 +178,7 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 
 	// ── Command Code 账号回调（无需控制台认证：由 commandcode.ai 浏览器跳转 / Studio 表单提交触发，凭一次性 state 校验） ──
 	if path == "/admin/api/account/callback" && (method == "GET" || method == "POST") {
-		handleAccountCallback(w, r)
+		ServeCallback(w, r)
 		return
 	}
 
@@ -200,6 +202,10 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		handleAccountStart(w, r)
 	case path == "/admin/api/account/status" && method == "GET":
 		handleAccountStatus(w, r)
+	case path == "/admin/api/account/details" && method == "GET":
+		handleAccountDetails(w, r)
+	case path == "/admin/api/account/cancel" && method == "POST":
+		handleAccountCancel(w, r)
 	case path == "/admin/api/account/token" && method == "POST":
 		handleAccountToken(w, r)
 	case path == "/admin/api/overview" && method == "GET":
@@ -238,26 +244,7 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		logging.Log("info", "Key state reset via admin", map[string]any{"keyPrefix": key})
 		httpx.SendJSON(w, 200, map[string]any{"ok": true})
 	case path == "/admin/api/models" && method == "GET":
-		cfg := config.Get()
-		cat := handlers.GetModelCatalog()
-		models := handlers.BuiltinModels
-		source := "builtin"
-		if !cfg.UseProviderModels {
-			source = "builtin"
-		}
-		var version any = nil
-		var fetchedAt any = nil
-		if cat != nil {
-			models = cat.Models
-			source = "provider"
-			version = cat.Version
-			fetchedAt = cat.FetchedAt
-		}
-		httpx.SendJSON(w, 200, map[string]any{
-			"source": source, "version": version, "fetchedAt": fetchedAt,
-			"refreshIntervalMs": cfg.ModelRefreshIntervalMs, "useProviderModels": cfg.UseProviderModels,
-			"error": nil, "models": models,
-		})
+		httpx.SendJSON(w, 200, buildModelsPayload(q))
 	case path == "/admin/api/models/refresh" && method == "POST":
 		apiKey := ""
 		if m := regexp.MustCompile(`user_[a-zA-Z0-9_-]+`).FindString(r.Header.Get("Authorization")); m != "" {
@@ -415,5 +402,72 @@ func handleEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+}
+
+// buildModelsPayload 构造 /admin/api/models 响应：目录 + 当前套餐 + 每个模型的最低套餐/可用性标注。
+// 查询参数：?plan=all|go|goat|pro|provider|max 预览指定套餐；?available=1 只返回可用模型。
+func buildModelsPayload(q url.Values) map[string]any {
+	cfg := config.Get()
+	cat := handlers.GetModelCatalog()
+	models := handlers.BuiltinModels
+	source := "builtin"
+	var version any = nil
+	var fetchedAt any = nil
+	if cat != nil {
+		models = cat.Models
+		source = "provider"
+		version = cat.Version
+		fetchedAt = cat.FetchedAt
+	}
+
+	key := cfg.APIKey
+	facts, haveFacts := account.Cached(key)
+	planInfo := map[string]any{"planId": "", "name": "", "tier": "", "tierWeight": -1, "source": "unknown", "monthlyCredits": nil, "detected": false, "onDemand": false}
+	if cfg.ModelPlanOverride != "" {
+		if w, ok := plan.Weight(cfg.ModelPlanOverride); ok {
+			planInfo = map[string]any{"planId": "", "name": plan.Label(cfg.ModelPlanOverride), "tier": cfg.ModelPlanOverride, "tierWeight": w, "source": "override", "monthlyCredits": nil, "detected": false, "onDemand": false}
+		}
+	} else if haveFacts && facts.Plan != nil {
+		var mc any = nil
+		if facts.Plan.MonthlyCredits != nil {
+			mc = *facts.Plan.MonthlyCredits
+		}
+		planInfo = map[string]any{
+			"planId": facts.Plan.PlanID, "name": facts.Plan.Name, "tier": facts.Plan.Tier, "tierWeight": facts.Plan.TierWeight,
+			"status": facts.Plan.Status, "monthlyCredits": mc, "currentPeriodStart": facts.Plan.CurrentPeriodStart, "currentPeriodEnd": facts.Plan.CurrentPeriodEnd,
+			"source": facts.Plan.Source, "detected": facts.PlanKnown(), "onDemand": facts.OnDemand(),
+		}
+	}
+
+	access := handlers.PlanAccessFor(cfg, key)
+	if preview := strings.ToLower(strings.TrimSpace(q.Get("plan"))); preview != "" && preview != "all" {
+		if w, ok := plan.Weight(preview); ok {
+			access = plan.Access{Known: true, Weight: w, Overrides: cfg.ModelPlanOverrides}
+		}
+	}
+	annotated := handlers.AnnotateModels(models, access)
+	onlyAvailable := q.Get("available") == "1" || q.Get("available") == "true"
+	out := make([]handlers.AnnotatedModel, 0, len(annotated))
+	available, unknown := 0, 0
+	for _, a := range annotated {
+		if a.Available {
+			available++
+		}
+		if !a.TierKnown {
+			unknown++
+		}
+		if onlyAvailable && !a.Available {
+			continue
+		}
+		out = append(out, a)
+	}
+	return map[string]any{
+		"source": source, "version": version, "fetchedAt": fetchedAt,
+		"refreshIntervalMs": cfg.ModelRefreshIntervalMs, "useProviderModels": cfg.UseProviderModels,
+		"error": nil, "usePlanFilter": cfg.ModelPlanFilter,
+		"plan": planInfo, "tiers": plan.Tiers(),
+		"models": out,
+		"counts": map[string]any{"total": len(annotated), "available": available, "unknown": unknown},
 	}
 }

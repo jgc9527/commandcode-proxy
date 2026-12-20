@@ -18,9 +18,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.0.0"
+const AppVersion = "2.1.0"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -50,6 +52,9 @@ type Config struct {
 	WebSearch              bool    `json:"webSearch"`
 	UseProviderModels      bool    `json:"useProviderModels"`
 	ModelRefreshIntervalMs int     `json:"modelRefreshIntervalMs"`
+	ModelPlanFilter        bool              `json:"modelPlanFilter"`
+	ModelPlanOverride      string            `json:"modelPlanOverride"`
+	ModelPlanOverrides     map[string]string `json:"modelPlanOverrides"`
 	WebSearchTimeoutMs     int     `json:"webSearchTimeoutMs"`
 	StreamIdleMs           int     `json:"streamIdleMs"`
 	NonstreamIdleMs        int     `json:"nonstreamIdleMs"`
@@ -86,6 +91,7 @@ var defaultKeys = []string{
 	"port", "host", "apiBase", "projectSlug", "apiKey", "logFile", "logLevel", "zdr",
 	"upstreamProxy", "fingerprintSalt", "deviceProjectDir", "cliMode", "cliSessionMode",
 	"emptySystemPlaceholder", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
+	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides",
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
 	"maxToolImageMb", "keepaliveTimeoutMs", "cliVersion", "cliVersionRefreshMs",
@@ -120,6 +126,8 @@ var envMap = map[string]envSpec{
 	"projectSlug":            {"PROJECT_SLUG", func(v string) (any, bool) { return v, true }},
 	"logFile":                {"LOG_FILE", func(v string) (any, bool) { return v, true }},
 	"useProviderModels":      {"CC_USE_PROVIDER_MODELS", func(v string) (any, bool) { return v != "false", true }},
+	"modelPlanFilter":        {"CC_MODEL_PLAN_FILTER", func(v string) (any, bool) { return v == "1" || v == "true", true }},
+	"modelPlanOverride":      {"CC_MODEL_PLAN_OVERRIDE", func(v string) (any, bool) { return v, true }},
 	"zdr":                    {"CMD_ZDR", func(v string) (any, bool) { return v == "1", true }},
 	"fingerprintSalt":        {"CC_FINGERPRINT_SALT", func(v string) (any, bool) { return v, true }},
 	"deviceProjectDir":       {"CC_DEVICE_PROJECT_DIR", func(v string) (any, bool) { return v, true }},
@@ -195,6 +203,9 @@ func defaultConfig() *Config {
 		EmptySystemPlaceholder: true,
 		UseProviderModels:      true,
 		ModelRefreshIntervalMs: 5 * 60 * 1000,
+		ModelPlanFilter:        false,
+		ModelPlanOverride:      "",
+		ModelPlanOverrides:     map[string]string{},
 		WebSearchTimeoutMs:     8000,
 		StreamIdleMs:           30000,
 		NonstreamIdleMs:        90000,
@@ -326,6 +337,16 @@ func setField(cfg *Config, key string, v any) bool {
 		if b, ok := toBool(v); ok { cfg.UseProviderModels = b; return true }
 	case "modelRefreshIntervalMs":
 		if n, ok := toInt(v); ok { cfg.ModelRefreshIntervalMs = n; return true }
+	case "modelPlanFilter":
+		if b, ok := toBool(v); ok { cfg.ModelPlanFilter = b; return true }
+	case "modelPlanOverride":
+		s := strings.ToLower(strings.TrimSpace(toStr(v)))
+		if s == "" { cfg.ModelPlanOverride = ""; return true }
+		if n, ok := plan.NormalizeTier(s); ok && n != plan.TierHidden { cfg.ModelPlanOverride = n; return true }
+		return false
+	case "modelPlanOverrides":
+		if m, ok := toPlanOverrides(v); ok { cfg.ModelPlanOverrides = m; return true }
+		return false
 	case "webSearchTimeoutMs":
 		if n, ok := toInt(v); ok { cfg.WebSearchTimeoutMs = n; return true }
 	case "streamIdleMs":
@@ -377,6 +398,12 @@ func fieldValue(cfg *Config, key string) any {
 	case "webSearch": return cfg.WebSearch
 	case "useProviderModels": return cfg.UseProviderModels
 	case "modelRefreshIntervalMs": return cfg.ModelRefreshIntervalMs
+	case "modelPlanFilter": return cfg.ModelPlanFilter
+	case "modelPlanOverride": return cfg.ModelPlanOverride
+	case "modelPlanOverrides":
+		out := map[string]string{}
+		for k, v := range cfg.ModelPlanOverrides { out[k] = v }
+		return out
 	case "webSearchTimeoutMs": return cfg.WebSearchTimeoutMs
 	case "streamIdleMs": return cfg.StreamIdleMs
 	case "nonstreamIdleMs": return cfg.NonstreamIdleMs
@@ -607,6 +634,9 @@ var fieldRules = map[string]fieldRule{
 	"webSearch":              {kind: "bool"},
 	"useProviderModels":      {kind: "bool"},
 	"modelRefreshIntervalMs": {kind: "int", min: 0, hasMin: true},
+	"modelPlanFilter":        {kind: "bool"},
+	"modelPlanOverride":      {kind: "enum", values: []string{"", "go", "goat", "pro", "provider", "max"}},
+	"modelPlanOverrides":     {kind: "planOverrides"},
 	"webSearchTimeoutMs":     {kind: "int", min: 1, hasMin: true},
 	"streamIdleMs":           {kind: "int", min: 1, hasMin: true},
 	"nonstreamIdleMs":        {kind: "int", min: 1, hasMin: true},
@@ -705,6 +735,8 @@ func validateField(key string, value any) validated {
 			return validated{reason: "管理令牌至少需要 8 个字符"}
 		}
 		return validated{ok: true, value: s}
+	case "planOverrides":
+		return validatePlanOverrides(value)
 	default:
 		return validated{ok: true, value: toStr(value)}
 	}
@@ -969,4 +1001,49 @@ func ParseURL(raw string) (scheme, host, port, username, password, path, query s
 		return "", "", "", "", "", "", "", err
 	}
 	return u.scheme, u.host, u.port, u.username, u.password, u.path, u.query, nil
+}
+
+// toPlanOverrides 把任意 JSON / Go 值转换为 map[string]string（模型 → 套餐覆盖表）。
+func toPlanOverrides(v any) (map[string]string, bool) {
+	out := map[string]string{}
+	switch t := v.(type) {
+	case nil:
+		return out, true
+	case map[string]string:
+		for k, val := range t {
+			out[k] = val
+		}
+		return out, true
+	case map[string]any:
+		for k, val := range t {
+			s, ok := val.(string)
+			if !ok {
+				return nil, false
+			}
+			out[k] = s
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// validatePlanOverrides 校验 modelPlanOverrides：键为非空模型 ID，值为 go/goat/pro/provider/max/hidden。
+func validatePlanOverrides(value any) validated {
+	m, ok := toPlanOverrides(value)
+	if !ok {
+		return validated{reason: "需要对象：{模型ID: 套餐}，套餐可选 go / goat / pro / provider / max / hidden"}
+	}
+	out := map[string]string{}
+	for k, v := range m {
+		id := strings.TrimSpace(k)
+		if id == "" {
+			return validated{reason: "模型 ID 不能为空"}
+		}
+		n, ok := plan.NormalizeTier(v)
+		if !ok {
+			return validated{reason: fmt.Sprintf("模型 %s 的套餐值无效（可选：go / goat / pro / provider / max / hidden）", id)}
+		}
+		out[id] = n
+	}
+	return validated{ok: true, value: out}
 }
