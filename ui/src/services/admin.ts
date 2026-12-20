@@ -110,6 +110,22 @@ export interface AccountDetails {
   blocked?: string;
 }
 
+export interface AccessKeyLimits { period: 'total' | 'daily' | 'monthly'; maxRequests: number; maxTokens: number; rpm: number }
+
+export interface AccessKeyUsage { window: string; requests: number; tokensIn: number; tokensOut: number }
+
+export interface AccessKeyIP { ip: string; count: number; first: number; last: number }
+
+export interface AccessKeyItem {
+  id: string; name: string; mask: string; createdAt: number; revokedAt?: number;
+  limits: AccessKeyLimits; models?: string[]; usage: AccessKeyUsage; tokens: number;
+  lastUsedAt?: number; lastIP?: string; ips?: AccessKeyIP[];
+}
+
+export interface AccessKeysPayload { items: AccessKeyItem[]; count: number; active: number; requireAccessKey: boolean }
+
+export interface AccessKeyCreateResult { ok: true; key: string; item: AccessKeyItem }
+
 export interface LogEntry { seq: number; ts: string; level: string; msg: string; data?: unknown }
 
 export interface KeyState {
@@ -216,6 +232,12 @@ export const api = {
     return req<{ items: LogEntry[]; seq: number; cap: number; level: string }>('GET', '/admin/api/logs' + (p.toString() ? '?' + p : ''));
   },
   logsDownloadUrl: (level = 'all') => `/admin/api/logs/download?level=${encodeURIComponent(level)}`,
+  // 代理访问密钥（sk-ccp-…）
+  accessKeys: () => req<AccessKeysPayload>('GET', '/admin/api/access-keys'),
+  createAccessKey: (body: { name: string; models: string[]; limits: AccessKeyLimits }) => req<AccessKeyCreateResult>('POST', '/admin/api/access-keys', body),
+  updateAccessKey: (id: string, body: { name?: string; models?: string[]; limits?: AccessKeyLimits }) => req<{ ok: true; item: AccessKeyItem }>('PUT', `/admin/api/access-keys/${id}`, body),
+  deleteAccessKey: (id: string) => req<{ ok: true }>('DELETE', `/admin/api/access-keys/${id}`),
+  accessKeyAction: (id: string, action: 'revoke' | 'rotate' | 'reset-usage') => req<{ ok: true; item?: AccessKeyItem; key?: string }>('POST', `/admin/api/access-keys/${id}/${action}`, {}),
 };
 
 /** SSE 事件流：断线指数退避重连。返回关闭函数。 */

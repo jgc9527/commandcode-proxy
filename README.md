@@ -121,6 +121,7 @@ ccp-console/
 | `cliVersion` / `cliVersionRefreshMs` / `cliVersionUrl` | `CC_VERSION` / `CC_VERSION_REFRESH_MS` / `CC_VERSION_URL` | `""` / 24h / npm | CLI 版本跟随 |
 | `adminToken` | `CC_ADMIN_TOKEN` | 首次自动生成 | 控制台管理令牌 |
 | `apiKey` | — | `""` | 在控制台「账号」页绑定的 Command Code 账号密钥（请求未带 `Authorization`/`x-api-key` 时兜底；不在界面回显明文） |
+| `requireAccessKey` | `CC_REQUIRE_ACCESS_KEY` | `false` | 开启后 `/v1/*` 只接受控制台签发的 `sk-ccp-…` 访问密钥（见「密钥」页）；关闭时 `user_…` 密钥与 `apiKey` 兜底仍可用 |
 
 环境变量永远优先于 config.json；被环境变量覆写的字段在 UI 里置灰只读。
 
@@ -139,6 +140,7 @@ ccp-console/
 - `GET /admin/api/requests[?protocol=&outcome=&model=&q=&limit=&before=]` · `GET /admin/api/requests/:id`
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
+- `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
@@ -175,13 +177,24 @@ ccp-console/
 - 「模型」页：套餐卡（名称 / 来源 / 可用数）、「全部 / 当前套餐可用」切换、每行「最低套餐」Tag 与「可用 / 套餐外 / 免费 / 未收录」状态、「模型列表配置」抽屉（`modelPlanFilter`、`modelPlanOverride`、`modelPlanOverrides` 覆盖表）。
 - `GET /v1/models`：默认输出完整目录（条目新增 `tier` / `tierLabel` / `free` 字段，旧字段不变）；`modelPlanFilter=true` 且能识别当前套餐时只输出可用模型；请求自带 API 密钥时按该密钥对应的套餐（无法识别则不缓存过滤，异步预热后生效）。
 
+## 代理访问密钥（sk-ccp-…）
+
+「密钥」页可为客户端签发控制台自己的访问密钥，客户端用它访问本代理，上游仍使用「账号」页绑定的 Command Code 账号密钥（不必把 `user_…` 密钥发给每个客户端）。
+
+- 格式 `sk-ccp-` + 24 字节随机数；服务端只保存 SHA-256 与掩码，完整密钥只在创建 / 轮换的响应里返回一次，列表与磁盘均不支持回看。
+- 能力：创建（派生）、轮换（旧密钥立即失效）、撤销（保留记录与统计）、删除、重置用量；逐密钥配额（累计 / 每日 / 每月，请求数 + token 数）、RPM 限流、模型白名单（精确 ID 或 `deepseek/*` 通配）、使用 IP 记录（最近 20 个，含次数与首次/最近时间）。
+- 鉴权顺序：`sk-ccp-…` → 访问密钥（校验撤销/配额/RPM，记录 IP 与请求数）；`user_…` → 透传；无密钥 → `config.apiKey` 兜底。`requireAccessKey=true`（设置 → 访问控制，或 `CC_REQUIRE_ACCESS_KEY=1`）时只接受访问密钥。
+- 用量计数持久化在 `access-keys.json`（原子写 + `.bak`，计数去抖 2s），重启后保留；`/admin/api/overview` 返回 `accessKeys{total,active,required}`。请求计数包含经该密钥鉴权通过的全部 `/v1/*` 调用（含 `/v1/models` 与被模型白名单拒绝的请求），token 计数只累计实际转发到上游的输入/输出用量。
+- 错误语义：超限 429（`quota_exceeded` / `rpm_exceeded` + `Retry-After`）；模型不在白名单 403（`model_not_allowed`）；无效/撤销 401（`invalid_api_key` / `key_revoked`）；未绑定 Command Code 账号时使用访问密钥 503（`no_account`）。`/v1/messages` 用 Anthropic 错误形状，其余用 OpenAI 形状。
+- 客户端示例：`curl http://127.0.0.1:3050/v1/chat/completions -H "Authorization: Bearer sk-ccp-…" -H "Content-Type: application/json" -d '{…}'`。
+
 ## 构建
 
 ```bash
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（196 个测试，启动 Go 二进制 + loopback mock 上游）
+npm test             # node --test test/*.test.mjs（201 个测试，启动 Go 二进制 + loopback mock 上游）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```

@@ -2,6 +2,7 @@
 package httpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,9 +160,9 @@ func GetAPIKey(h http.Header) string {
 	return ""
 }
 
-// GetAPIKeyOrConfig 优先取请求头里的 key；没有时回退到 config.json 的 apiKey
+// GetAPIKeyOrConfigHeader 优先取请求头里的 key；没有时回退到 config.json 的 apiKey
 // （通过控制台「账号」页绑定 Command Code 账号或手动粘贴密钥保存的那把）。
-func GetAPIKeyOrConfig(h http.Header) string {
+func GetAPIKeyOrConfigHeader(h http.Header) string {
 	if k := GetAPIKey(h); k != "" {
 		return k
 	}
@@ -171,6 +172,36 @@ func GetAPIKeyOrConfig(h http.Header) string {
 		}
 	}
 	return ""
+}
+
+// ── 请求上下文里的上游密钥 ─────────────────────────────────────
+//
+// 代理访问密钥（sk-ccp-…）鉴权通过后，上游真正使用的 Command Code 密钥由鉴权层解析并
+// 放进请求上下文，handler 通过 GetAPIKeyOrConfig(r) 取用。
+
+type ccKeyCtxKey struct{}
+
+// WithCCKey 把上游 Command Code 密钥放进请求上下文。
+func WithCCKey(r *http.Request, key string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), ccKeyCtxKey{}, key))
+}
+
+// CCKeyFrom 取出请求上下文里的上游 Command Code 密钥（未设置时为空）。
+func CCKeyFrom(r *http.Request) string {
+	if v := r.Context().Value(ccKeyCtxKey{}); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// GetAPIKeyOrConfig 解析本次请求最终使用的上游密钥：鉴权层解析结果优先，其次请求头，最后 config.apiKey。
+func GetAPIKeyOrConfig(r *http.Request) string {
+	if k := CCKeyFrom(r); k != "" {
+		return k
+	}
+	return GetAPIKeyOrConfigHeader(r.Header)
 }
 
 // HeaderMap 把 http.Header 转为小写 key 的 map（对齐 Node 的 req.headers）。

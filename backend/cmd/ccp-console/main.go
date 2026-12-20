@@ -16,6 +16,7 @@ import (
 	"ccp-console/internal/handlers"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/upstream"
 )
@@ -37,6 +38,7 @@ func main() {
 	config.SetStartedAt(started)
 	root := resolveRoot()
 	createdAdminToken := config.Init(root)
+	proxykeys.Init(root)
 	cfg := config.Get()
 
 	// 启动即校验 upstreamProxy
@@ -225,13 +227,21 @@ func route(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "/v1/chat/completions" && r.Method == "POST":
-		handlers.WrapHandler("chat", handlers.HandleChat)(w, r)
+		if nr, ok := handlers.GuardAccess(w, r, "chat"); ok {
+			handlers.WrapHandler("chat", handlers.HandleChat)(w, nr)
+		}
 	case path == "/v1/messages" && r.Method == "POST":
-		handlers.WrapHandler("messages", handlers.HandleMessages)(w, r)
+		if nr, ok := handlers.GuardAccess(w, r, "messages"); ok {
+			handlers.WrapHandler("messages", handlers.HandleMessages)(w, nr)
+		}
 	case path == "/v1/responses" && r.Method == "POST":
-		handlers.WrapHandler("responses", handlers.HandleResponses)(w, r)
+		if nr, ok := handlers.GuardAccess(w, r, "responses"); ok {
+			handlers.WrapHandler("responses", handlers.HandleResponses)(w, nr)
+		}
 	case path == "/v1/models" && r.Method == "GET":
-		handlers.Models(w, r)
+		if nr, ok := handlers.GuardAccess(w, r, "models"); ok {
+			handlers.Models(w, nr)
+		}
 	case path == "/health":
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "OK")

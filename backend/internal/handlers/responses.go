@@ -15,6 +15,7 @@ import (
 	"ccp-console/internal/envelope"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/translate"
 	"ccp-console/internal/upstream"
@@ -52,7 +53,7 @@ func handleResponses(c *Ctx) {
 		sendResponsesError(c, 400, "invalid_request_error", "previous_response_id is not supported (this proxy is stateless); send the full input each turn", 0, false, nil)
 		return
 	}
-	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R)
 	if apiKey == "" {
 		sendResponsesError(c, 401, "authentication_error", "Missing API key. Send in Authorization: Bearer <key> or x-api-key header", 0, false, nil)
 		return
@@ -67,6 +68,10 @@ func handleResponses(c *Ctx) {
 	model, _ := chatReq["model"].(string)
 	if model == "" {
 		model = "deepseek/deepseek-v4-flash"
+	}
+	if !proxykeys.ModelAllowed(c.R, model) {
+		DenyModel(c, "responses", model)
+		return
 	}
 	responseID := translate.NewResponsesID("resp_")
 	created := util.NowUnix()

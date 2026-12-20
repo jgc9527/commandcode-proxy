@@ -15,6 +15,7 @@ import (
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/keystore"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/translate"
 	"ccp-console/internal/upstream"
@@ -58,7 +59,7 @@ func handleMessages(c *Ctx) {
 		sendAnthropicError(c, 400, "invalid_request_error", "Invalid JSON body", 0, false, nil)
 		return
 	}
-	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R)
 	if apiKey == "" {
 		c.SendJSON(401, map[string]any{"type": "error", "error": map[string]any{"type": "authentication_error", "message": "Missing API key. Send in Authorization: Bearer <key> or x-api-key header"}})
 		return
@@ -67,6 +68,10 @@ func handleMessages(c *Ctx) {
 	model, _ := anthropicReq["model"].(string)
 	if model == "" {
 		model = "claude-sonnet-4-6"
+	}
+	if !proxykeys.ModelAllowed(c.R, model) {
+		DenyModel(c, "messages", model)
+		return
 	}
 	conv := translate.ConvertAnthropicToOpenAI(anthropicReq)
 	openaiReq := conv.OpenAIReq
@@ -219,7 +224,7 @@ func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.Ca
 		}
 		lr := startLineReader(roundResponse.Body)
 		readErr := error(nil)
-		readLoop:
+	readLoop:
 		for {
 			line, done, err := lr.next(cfg.StreamIdleTimeoutMs)
 			if err != nil {

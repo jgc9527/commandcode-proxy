@@ -3,7 +3,6 @@ package handlers
 
 import (
 	"context"
-	"sync"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"ccp-console/internal/apierr"
@@ -20,6 +20,7 @@ import (
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/keystore"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/translate"
 	"ccp-console/internal/upstream"
@@ -125,7 +126,7 @@ func HandleChat(c *Ctx) {
 		c.BodyErrorJSON(berr)
 		return
 	}
-	apiKey := httpx.GetAPIKeyOrConfig(c.R.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(c.R)
 	if apiKey == "" {
 		c.SendJSON(401, map[string]any{"error": map[string]any{"message": "Missing API key. Send in Authorization: Bearer <key> or x-api-key header", "type": "auth_error"}})
 		return
@@ -134,6 +135,10 @@ func HandleChat(c *Ctx) {
 	model, _ := openaiReq["model"].(string)
 	if model == "" {
 		model = "deepseek/deepseek-v4-flash"
+	}
+	if !proxykeys.ModelAllowed(c.R, model) {
+		DenyModel(c, "chat", model)
+		return
 	}
 	completionID := "chatcmpl-" + shortUUID(12)
 	created := util.NowUnix()
@@ -684,9 +689,9 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 	}
 	translate.NormalizeUsage(usage)
 	usageObj := map[string]any{
-		"prompt_tokens":     usage.InputTokens,
-		"completion_tokens": usage.OutputTokens,
-		"total_tokens":      usage.InputTokens + usage.OutputTokens,
+		"prompt_tokens":         usage.InputTokens,
+		"completion_tokens":     usage.OutputTokens,
+		"total_tokens":          usage.InputTokens + usage.OutputTokens,
 		"prompt_tokens_details": map[string]any{"cached_tokens": usage.CachedInputTokens},
 	}
 	c.SendJSON(200, map[string]any{

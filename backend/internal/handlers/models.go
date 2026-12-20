@@ -3,12 +3,12 @@ package handlers
 
 import (
 	"context"
-	"strings"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +17,7 @@ import (
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
 	"ccp-console/internal/plan"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/upstream"
 	"ccp-console/internal/util"
 )
@@ -65,7 +66,7 @@ type ModelCatalog struct {
 }
 
 var (
-	catalogMu   sync.Mutex
+	catalogMu    sync.Mutex
 	modelCatalog *ModelCatalog
 )
 
@@ -250,7 +251,7 @@ func PlanAccessFor(cfg *config.Config, apiKey string) plan.Access {
 // 默认输出完整目录；config.modelPlanFilter 开启且能识别当前套餐时，只输出该套餐可用模型（未知一律 fail-open）。
 func Models(w http.ResponseWriter, r *http.Request) {
 	c := NewCtx(w, r)
-	apiKey := httpx.GetAPIKeyOrConfig(r.Header)
+	apiKey := httpx.GetAPIKeyOrConfig(r)
 	models := FetchModels(apiKey)
 	cfg := config.Get()
 	var access plan.Access
@@ -262,9 +263,13 @@ func Models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := util.NowUnix()
+	ak := proxykeys.FromRequest(r)
 	data := make([]any, 0, len(models))
 	for _, m := range models {
 		if cfg.ModelPlanFilter && access.Known && !access.Allowed(m.ID) {
+			continue
+		}
+		if ak != nil && !ak.Allows(m.ID) {
 			continue
 		}
 		item := map[string]any{"id": m.ID, "object": "model", "created": now, "owned_by": "command-code"}

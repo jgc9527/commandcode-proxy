@@ -17,10 +17,11 @@ import (
 	"ccp-console/internal/account"
 	"ccp-console/internal/config"
 	"ccp-console/internal/handlers"
-	"ccp-console/internal/plan"
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/keystore"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/plan"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/telemetry"
 	"ccp-console/internal/upstream"
@@ -29,9 +30,11 @@ import (
 const maxSSE = 32
 
 var (
-	sseClients atomic.Int64
-	reqIDRe    = regexp.MustCompile(`^/admin/api/requests/([A-Za-z0-9_]+)$`)
-	keyHashRe  = regexp.MustCompile(`^/admin/api/keys/([a-f0-9]{8,16})$`)
+	sseClients     atomic.Int64
+	reqIDRe        = regexp.MustCompile(`^/admin/api/requests/([A-Za-z0-9_]+)$`)
+	keyHashRe      = regexp.MustCompile(`^/admin/api/keys/([a-f0-9]{8,16})$`)
+	accessKeyRe    = regexp.MustCompile(`^/admin/api/access-keys/(ak_[a-f0-9]{8})$`)
+	accessKeyActRe = regexp.MustCompile(`^/admin/api/access-keys/(ak_[a-f0-9]{8})/(revoke|rotate|reset-usage)$`)
 )
 
 func rssMB() int {
@@ -96,8 +99,8 @@ func OverviewPayload() map[string]any {
 		"uptimeMs": now - config.StartedAt(), "rssMB": rssMB(),
 		"inflight": state.GetInflight(), "maxInflight": cfg.MaxInflight,
 		"rps": ws.RPS, "rpm": ws.RPM, "req1m": ws.Req1m, "errorRate1m": ws.ErrorRate1m, "p50Ms": ws.P50Ms,
-		"spark": ws.Spark,
-		"retry": map[string]any{"rewinds": state.RetryRewinds(), "recovered": state.RetryRecovered()},
+		"spark":               ws.Spark,
+		"retry":               map[string]any{"rewinds": state.RetryRewinds(), "recovered": state.RetryRecovered()},
 		"consecutiveTimeouts": state.GetConsecutiveTimeouts(),
 		"upstream": map[string]any{
 			"base": cfg.APIBase, "host": hostOf(cfg.APIBase), "version": vs["version"],
@@ -110,7 +113,8 @@ func OverviewPayload() map[string]any {
 		},
 		"requests": telemetry.Count(), "keys": keystore.Count(),
 		"webSearch": cfg.WebSearch, "zdr": cfg.ZDR, "logLevel": cfg.LogLevel,
-		"account": AccountSummary(),
+		"accessKeys": accessKeysOverview(),
+		"account":    AccountSummary(),
 	}
 }
 
@@ -231,6 +235,25 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 		httpx.SendJSON(w, 200, rec)
+	case path == "/admin/api/access-keys" && method == "GET":
+		handleAccessKeysList(w, r)
+	case path == "/admin/api/access-keys" && method == "POST":
+		handleAccessKeyCreate(w, r)
+	case accessKeyActRe.MatchString(path) && method == "POST":
+		m := accessKeyActRe.FindStringSubmatch(path)
+		handleAccessKeyAction(w, r, m[1], m[2])
+	case accessKeyRe.MatchString(path):
+		m := accessKeyRe.FindStringSubmatch(path)
+		switch method {
+		case "GET":
+			handleAccessKeyGet(w, r, m[1])
+		case "PUT":
+			handleAccessKeyUpdate(w, r, m[1])
+		case "DELETE":
+			handleAccessKeyDelete(w, r, m[1])
+		default:
+			httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
+		}
 	case path == "/admin/api/keys" && method == "GET":
 		cfg := config.Get()
 		httpx.SendJSON(w, 200, map[string]any{"items": keystore.List(), "maxInflight": cfg.MaxInflight})
@@ -470,4 +493,10 @@ func buildModelsPayload(q url.Values) map[string]any {
 		"models": out,
 		"counts": map[string]any{"total": len(annotated), "available": available, "unknown": unknown},
 	}
+}
+
+// accessKeysOverview 返回访问密钥计数（供总览页展示）。
+func accessKeysOverview() map[string]any {
+	total, active := proxykeys.Summary()
+	return map[string]any{"total": total, "active": active, "required": config.Get().RequireAccessKey}
 }

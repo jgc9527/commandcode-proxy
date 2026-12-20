@@ -34,12 +34,12 @@ import (
 )
 
 const (
-	loginDefaultPortStart     = 5959
-	loginDefaultPortAttempts  = 10
-	loginDefaultTimeoutMs     = 120_000
-	loginBodyLimit            = 10_000
-	accountLoginAttemptRetentionMs   = 10 * 60 * 1000
-	loginValidateTimeout      = 8 * time.Second
+	loginDefaultPortStart          = 5959
+	loginDefaultPortAttempts       = 10
+	loginDefaultTimeoutMs          = 120_000
+	loginBodyLimit                 = 10_000
+	accountLoginAttemptRetentionMs = 10 * 60 * 1000
+	loginValidateTimeout           = 8 * time.Second
 )
 
 // loginAllowedOrigins 是允许向回环回调 POST 凭据的 Studio 来源（参考实现 LOGIN_ALLOWED_ORIGINS）。

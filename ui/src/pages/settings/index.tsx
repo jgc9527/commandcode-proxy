@@ -21,6 +21,7 @@ const F: FieldDef[] = [
   { key: 'emptySystemPlaceholder', label: '空 system 占位', desc: '无 system prompt 时发送空格占位，阻止上游注入约 7.5K token 默认提示词。', tab: 'behavior', kind: 'bool' },
   { key: 'webSearch', label: '服务端网页搜索', desc: '由本代理调用 /v1/web-search 执行 Anthropic 的 web_search_20250305 工具。', tab: 'behavior', kind: 'bool' },
   { key: 'webSearchTimeoutMs', label: '搜索超时', desc: '单次 /v1/web-search 调用的超时。', tab: 'behavior', kind: 'int', unit: 'ms' },
+  { key: 'requireAccessKey', label: '强制访问密钥', desc: '开启后 /v1/* 只接受控制台签发的 sk-ccp-… 访问密钥（在「密钥」页创建）；关闭时仍允许 user_ 密钥与账号兜底。', tab: 'access', kind: 'bool' },
   { key: 'maxBodyMb', label: '请求体上限', desc: '超过返回 413；单请求内存峰值约为体积的 5–7 倍。', tab: 'limits', kind: 'int', unit: 'MB' },
   { key: 'maxInflight', label: '在途上限', desc: '超过返回 503 + Retry-After: 5；/health 与 / 除外；0 = 不限。', tab: 'limits', kind: 'int', unit: '个' },
   { key: 'streamIdleMs', label: '流式空闲超时', desc: '仅计等待上游数据的时长，收到数据即重置。', tab: 'limits', kind: 'int', unit: 'ms' },
@@ -41,7 +42,7 @@ const F: FieldDef[] = [
 ];
 const TABS = [
   { key: 'basic', label: '基础' }, { key: 'upstream', label: '上游' }, { key: 'behavior', label: '请求行为' },
-  { key: 'limits', label: '限额与超时' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' },
+  { key: 'limits', label: '限额与超时' }, { key: 'access', label: '访问控制' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' },
 ];
 
 export default function SettingsPage() {
@@ -175,6 +176,6 @@ export default function SettingsPage() {
 }
 
 function envNameOf(key: string): string {
-  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
   return m[key] || key;
 }

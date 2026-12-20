@@ -22,7 +22,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.1.0"
+const AppVersion = "2.2.0"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -35,55 +35,56 @@ type DeviceProfile struct {
 
 // Config 是生效配置 + 派生值。JSON tag 与 config.json 键一致。
 type Config struct {
-	Port                   int     `json:"port"`
-	Host                   string  `json:"host"`
-	APIBase                string  `json:"apiBase"`
-	ProjectSlug            string  `json:"projectSlug"`
-	APIKey                 string  `json:"apiKey"`
-	LogFile                string  `json:"logFile"`
-	LogLevel               string  `json:"logLevel"`
-	ZDR                    bool    `json:"zdr"`
-	UpstreamProxy          string  `json:"upstreamProxy"`
-	FingerprintSalt        string  `json:"fingerprintSalt"`
-	DeviceProjectDir       string  `json:"deviceProjectDir"`
-	CliMode                string  `json:"cliMode"`
-	CliSessionMode         string  `json:"cliSessionMode"`
-	EmptySystemPlaceholder bool    `json:"emptySystemPlaceholder"`
-	WebSearch              bool    `json:"webSearch"`
-	UseProviderModels      bool    `json:"useProviderModels"`
-	ModelRefreshIntervalMs int     `json:"modelRefreshIntervalMs"`
+	Port                   int               `json:"port"`
+	Host                   string            `json:"host"`
+	APIBase                string            `json:"apiBase"`
+	ProjectSlug            string            `json:"projectSlug"`
+	APIKey                 string            `json:"apiKey"`
+	LogFile                string            `json:"logFile"`
+	LogLevel               string            `json:"logLevel"`
+	ZDR                    bool              `json:"zdr"`
+	UpstreamProxy          string            `json:"upstreamProxy"`
+	FingerprintSalt        string            `json:"fingerprintSalt"`
+	DeviceProjectDir       string            `json:"deviceProjectDir"`
+	CliMode                string            `json:"cliMode"`
+	CliSessionMode         string            `json:"cliSessionMode"`
+	EmptySystemPlaceholder bool              `json:"emptySystemPlaceholder"`
+	WebSearch              bool              `json:"webSearch"`
+	UseProviderModels      bool              `json:"useProviderModels"`
+	ModelRefreshIntervalMs int               `json:"modelRefreshIntervalMs"`
 	ModelPlanFilter        bool              `json:"modelPlanFilter"`
 	ModelPlanOverride      string            `json:"modelPlanOverride"`
 	ModelPlanOverrides     map[string]string `json:"modelPlanOverrides"`
-	WebSearchTimeoutMs     int     `json:"webSearchTimeoutMs"`
-	StreamIdleMs           int     `json:"streamIdleMs"`
-	NonstreamIdleMs        int     `json:"nonstreamIdleMs"`
-	UpstreamRetryMax       int     `json:"upstreamRetryMax"`
-	UpstreamRetryBaseMs    int     `json:"upstreamRetryBaseMs"`
-	MaxInflight            int     `json:"maxInflight"`
-	ClientDrainTimeoutMs   int     `json:"clientDrainTimeoutMs"`
-	MaxBodyMb              int     `json:"maxBodyMb"`
-	MaxToolImageMb         float64 `json:"maxToolImageMb"`
-	KeepaliveTimeoutMs     int     `json:"keepaliveTimeoutMs"`
-	CliVersion             string  `json:"cliVersion"`
-	CliVersionRefreshMs    int     `json:"cliVersionRefreshMs"`
-	CliVersionUrl          string  `json:"cliVersionUrl"`
-	AdminToken             string  `json:"adminToken"`
+	RequireAccessKey       bool              `json:"requireAccessKey"`
+	WebSearchTimeoutMs     int               `json:"webSearchTimeoutMs"`
+	StreamIdleMs           int               `json:"streamIdleMs"`
+	NonstreamIdleMs        int               `json:"nonstreamIdleMs"`
+	UpstreamRetryMax       int               `json:"upstreamRetryMax"`
+	UpstreamRetryBaseMs    int               `json:"upstreamRetryBaseMs"`
+	MaxInflight            int               `json:"maxInflight"`
+	ClientDrainTimeoutMs   int               `json:"clientDrainTimeoutMs"`
+	MaxBodyMb              int               `json:"maxBodyMb"`
+	MaxToolImageMb         float64           `json:"maxToolImageMb"`
+	KeepaliveTimeoutMs     int               `json:"keepaliveTimeoutMs"`
+	CliVersion             string            `json:"cliVersion"`
+	CliVersionRefreshMs    int               `json:"cliVersionRefreshMs"`
+	CliVersionUrl          string            `json:"cliVersionUrl"`
+	AdminToken             string            `json:"adminToken"`
 
 	// 派生值（不来自文件）
-	MaxBodySize            int64    `json:"-"`
-	StreamIdleTimeoutMs    int      `json:"-"`
-	NonstreamIdleTimeoutMs int      `json:"-"`
-	UpstreamRetryMaxEff    int      `json:"-"`
-	UpstreamRetryBaseMsEff int      `json:"-"`
-	MaxInflightEff         int      `json:"-"`
-	ClientDrainTimeoutEff  int      `json:"-"`
-	WebSearchTimeoutEff    int      `json:"-"`
-	MaxToolImageBytes      int      `json:"-"`
-	KeepaliveTimeoutEff    int      `json:"-"`
-	CliVersionPin          string   `json:"-"`
-	CliVersionRefreshEff   int      `json:"-"`
-	CliVersionUrls         []string `json:"-"`
+	MaxBodySize            int64         `json:"-"`
+	StreamIdleTimeoutMs    int           `json:"-"`
+	NonstreamIdleTimeoutMs int           `json:"-"`
+	UpstreamRetryMaxEff    int           `json:"-"`
+	UpstreamRetryBaseMsEff int           `json:"-"`
+	MaxInflightEff         int           `json:"-"`
+	ClientDrainTimeoutEff  int           `json:"-"`
+	WebSearchTimeoutEff    int           `json:"-"`
+	MaxToolImageBytes      int           `json:"-"`
+	KeepaliveTimeoutEff    int           `json:"-"`
+	CliVersionPin          string        `json:"-"`
+	CliVersionRefreshEff   int           `json:"-"`
+	CliVersionUrls         []string      `json:"-"`
 	DeviceProfile          DeviceProfile `json:"-"`
 }
 
@@ -91,7 +92,7 @@ var defaultKeys = []string{
 	"port", "host", "apiBase", "projectSlug", "apiKey", "logFile", "logLevel", "zdr",
 	"upstreamProxy", "fingerprintSalt", "deviceProjectDir", "cliMode", "cliSessionMode",
 	"emptySystemPlaceholder", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
-	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides",
+	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides", "requireAccessKey",
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
 	"maxToolImageMb", "keepaliveTimeoutMs", "cliVersion", "cliVersionRefreshMs",
@@ -128,6 +129,7 @@ var envMap = map[string]envSpec{
 	"useProviderModels":      {"CC_USE_PROVIDER_MODELS", func(v string) (any, bool) { return v != "false", true }},
 	"modelPlanFilter":        {"CC_MODEL_PLAN_FILTER", func(v string) (any, bool) { return v == "1" || v == "true", true }},
 	"modelPlanOverride":      {"CC_MODEL_PLAN_OVERRIDE", func(v string) (any, bool) { return v, true }},
+	"requireAccessKey":       {"CC_REQUIRE_ACCESS_KEY", func(v string) (any, bool) { return v == "1" || v == "true", true }},
 	"zdr":                    {"CMD_ZDR", func(v string) (any, bool) { return v == "1", true }},
 	"fingerprintSalt":        {"CC_FINGERPRINT_SALT", func(v string) (any, bool) { return v, true }},
 	"deviceProjectDir":       {"CC_DEVICE_PROJECT_DIR", func(v string) (any, bool) { return v, true }},
@@ -153,12 +155,12 @@ var envMap = map[string]envSpec{
 }
 
 var (
-	mu         sync.Mutex
-	current    atomic.Pointer[Config]
-	sources    = map[string]string{}
-	parseErr   string
-	rootDir    = "."
-	startedAt  int64
+	mu        sync.Mutex
+	current   atomic.Pointer[Config]
+	sources   = map[string]string{}
+	parseErr  string
+	rootDir   = "."
+	startedAt int64
 )
 
 // SetRootDir 设置 config.json 所在目录。
@@ -206,6 +208,7 @@ func defaultConfig() *Config {
 		ModelPlanFilter:        false,
 		ModelPlanOverride:      "",
 		ModelPlanOverrides:     map[string]string{},
+		RequireAccessKey:       false,
 		WebSearchTimeoutMs:     8000,
 		StreamIdleMs:           30000,
 		NonstreamIdleMs:        90000,
@@ -304,120 +307,239 @@ func toStr(v any) string {
 func setField(cfg *Config, key string, v any) bool {
 	switch key {
 	case "port":
-		if n, ok := toInt(v); ok { cfg.Port = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.Port = n
+			return true
+		}
 	case "host":
-		cfg.Host = toStr(v); return true
+		cfg.Host = toStr(v)
+		return true
 	case "apiBase":
-		cfg.APIBase = toStr(v); return true
+		cfg.APIBase = toStr(v)
+		return true
 	case "projectSlug":
-		cfg.ProjectSlug = toStr(v); return true
+		cfg.ProjectSlug = toStr(v)
+		return true
 	case "apiKey":
-		cfg.APIKey = toStr(v); return true
+		cfg.APIKey = toStr(v)
+		return true
 	case "logFile":
-		cfg.LogFile = toStr(v); return true
+		cfg.LogFile = toStr(v)
+		return true
 	case "logLevel":
-		cfg.LogLevel = toStr(v); return true
+		cfg.LogLevel = toStr(v)
+		return true
 	case "zdr":
-		if b, ok := toBool(v); ok { cfg.ZDR = b; return true }
+		if b, ok := toBool(v); ok {
+			cfg.ZDR = b
+			return true
+		}
 	case "upstreamProxy":
-		cfg.UpstreamProxy = toStr(v); return true
+		cfg.UpstreamProxy = toStr(v)
+		return true
 	case "fingerprintSalt":
-		cfg.FingerprintSalt = toStr(v); return true
+		cfg.FingerprintSalt = toStr(v)
+		return true
 	case "deviceProjectDir":
-		cfg.DeviceProjectDir = toStr(v); return true
+		cfg.DeviceProjectDir = toStr(v)
+		return true
 	case "cliMode":
-		cfg.CliMode = toStr(v); return true
+		cfg.CliMode = toStr(v)
+		return true
 	case "cliSessionMode":
-		cfg.CliSessionMode = toStr(v); return true
+		cfg.CliSessionMode = toStr(v)
+		return true
 	case "emptySystemPlaceholder":
-		if b, ok := toBool(v); ok { cfg.EmptySystemPlaceholder = b; return true }
+		if b, ok := toBool(v); ok {
+			cfg.EmptySystemPlaceholder = b
+			return true
+		}
 	case "webSearch":
-		if b, ok := toBool(v); ok { cfg.WebSearch = b; return true }
+		if b, ok := toBool(v); ok {
+			cfg.WebSearch = b
+			return true
+		}
 	case "useProviderModels":
-		if b, ok := toBool(v); ok { cfg.UseProviderModels = b; return true }
+		if b, ok := toBool(v); ok {
+			cfg.UseProviderModels = b
+			return true
+		}
 	case "modelRefreshIntervalMs":
-		if n, ok := toInt(v); ok { cfg.ModelRefreshIntervalMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.ModelRefreshIntervalMs = n
+			return true
+		}
 	case "modelPlanFilter":
-		if b, ok := toBool(v); ok { cfg.ModelPlanFilter = b; return true }
+		if b, ok := toBool(v); ok {
+			cfg.ModelPlanFilter = b
+			return true
+		}
 	case "modelPlanOverride":
 		s := strings.ToLower(strings.TrimSpace(toStr(v)))
-		if s == "" { cfg.ModelPlanOverride = ""; return true }
-		if n, ok := plan.NormalizeTier(s); ok && n != plan.TierHidden { cfg.ModelPlanOverride = n; return true }
+		if s == "" {
+			cfg.ModelPlanOverride = ""
+			return true
+		}
+		if n, ok := plan.NormalizeTier(s); ok && n != plan.TierHidden {
+			cfg.ModelPlanOverride = n
+			return true
+		}
 		return false
 	case "modelPlanOverrides":
-		if m, ok := toPlanOverrides(v); ok { cfg.ModelPlanOverrides = m; return true }
+		if m, ok := toPlanOverrides(v); ok {
+			cfg.ModelPlanOverrides = m
+			return true
+		}
 		return false
+	case "requireAccessKey":
+		if b, ok := toBool(v); ok {
+			cfg.RequireAccessKey = b
+			return true
+		}
 	case "webSearchTimeoutMs":
-		if n, ok := toInt(v); ok { cfg.WebSearchTimeoutMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.WebSearchTimeoutMs = n
+			return true
+		}
 	case "streamIdleMs":
-		if n, ok := toInt(v); ok { cfg.StreamIdleMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.StreamIdleMs = n
+			return true
+		}
 	case "nonstreamIdleMs":
-		if n, ok := toInt(v); ok { cfg.NonstreamIdleMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.NonstreamIdleMs = n
+			return true
+		}
 	case "upstreamRetryMax":
-		if n, ok := toInt(v); ok { cfg.UpstreamRetryMax = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.UpstreamRetryMax = n
+			return true
+		}
 	case "upstreamRetryBaseMs":
-		if n, ok := toInt(v); ok { cfg.UpstreamRetryBaseMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.UpstreamRetryBaseMs = n
+			return true
+		}
 	case "maxInflight":
-		if n, ok := toInt(v); ok { cfg.MaxInflight = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.MaxInflight = n
+			return true
+		}
 	case "clientDrainTimeoutMs":
-		if n, ok := toInt(v); ok { cfg.ClientDrainTimeoutMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.ClientDrainTimeoutMs = n
+			return true
+		}
 	case "maxBodyMb":
-		if n, ok := toInt(v); ok { cfg.MaxBodyMb = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.MaxBodyMb = n
+			return true
+		}
 	case "maxToolImageMb":
-		if f, ok := toFloat(v); ok { cfg.MaxToolImageMb = f; return true }
+		if f, ok := toFloat(v); ok {
+			cfg.MaxToolImageMb = f
+			return true
+		}
 	case "keepaliveTimeoutMs":
-		if n, ok := toInt(v); ok { cfg.KeepaliveTimeoutMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.KeepaliveTimeoutMs = n
+			return true
+		}
 	case "cliVersion":
-		cfg.CliVersion = toStr(v); return true
+		cfg.CliVersion = toStr(v)
+		return true
 	case "cliVersionRefreshMs":
-		if n, ok := toInt(v); ok { cfg.CliVersionRefreshMs = n; return true }
+		if n, ok := toInt(v); ok {
+			cfg.CliVersionRefreshMs = n
+			return true
+		}
 	case "cliVersionUrl":
-		cfg.CliVersionUrl = toStr(v); return true
+		cfg.CliVersionUrl = toStr(v)
+		return true
 	case "adminToken":
-		cfg.AdminToken = toStr(v); return true
+		cfg.AdminToken = toStr(v)
+		return true
 	}
 	return false
 }
 
 func fieldValue(cfg *Config, key string) any {
 	switch key {
-	case "port": return cfg.Port
-	case "host": return cfg.Host
-	case "apiBase": return cfg.APIBase
-	case "projectSlug": return cfg.ProjectSlug
-	case "apiKey": return cfg.APIKey
-	case "logFile": return cfg.LogFile
-	case "logLevel": return cfg.LogLevel
-	case "zdr": return cfg.ZDR
-	case "upstreamProxy": return cfg.UpstreamProxy
-	case "fingerprintSalt": return cfg.FingerprintSalt
-	case "deviceProjectDir": return cfg.DeviceProjectDir
-	case "cliMode": return cfg.CliMode
-	case "cliSessionMode": return cfg.CliSessionMode
-	case "emptySystemPlaceholder": return cfg.EmptySystemPlaceholder
-	case "webSearch": return cfg.WebSearch
-	case "useProviderModels": return cfg.UseProviderModels
-	case "modelRefreshIntervalMs": return cfg.ModelRefreshIntervalMs
-	case "modelPlanFilter": return cfg.ModelPlanFilter
-	case "modelPlanOverride": return cfg.ModelPlanOverride
+	case "port":
+		return cfg.Port
+	case "host":
+		return cfg.Host
+	case "apiBase":
+		return cfg.APIBase
+	case "projectSlug":
+		return cfg.ProjectSlug
+	case "apiKey":
+		return cfg.APIKey
+	case "logFile":
+		return cfg.LogFile
+	case "logLevel":
+		return cfg.LogLevel
+	case "zdr":
+		return cfg.ZDR
+	case "upstreamProxy":
+		return cfg.UpstreamProxy
+	case "fingerprintSalt":
+		return cfg.FingerprintSalt
+	case "deviceProjectDir":
+		return cfg.DeviceProjectDir
+	case "cliMode":
+		return cfg.CliMode
+	case "cliSessionMode":
+		return cfg.CliSessionMode
+	case "emptySystemPlaceholder":
+		return cfg.EmptySystemPlaceholder
+	case "webSearch":
+		return cfg.WebSearch
+	case "useProviderModels":
+		return cfg.UseProviderModels
+	case "modelRefreshIntervalMs":
+		return cfg.ModelRefreshIntervalMs
+	case "modelPlanFilter":
+		return cfg.ModelPlanFilter
+	case "modelPlanOverride":
+		return cfg.ModelPlanOverride
 	case "modelPlanOverrides":
 		out := map[string]string{}
-		for k, v := range cfg.ModelPlanOverrides { out[k] = v }
+		for k, v := range cfg.ModelPlanOverrides {
+			out[k] = v
+		}
 		return out
-	case "webSearchTimeoutMs": return cfg.WebSearchTimeoutMs
-	case "streamIdleMs": return cfg.StreamIdleMs
-	case "nonstreamIdleMs": return cfg.NonstreamIdleMs
-	case "upstreamRetryMax": return cfg.UpstreamRetryMax
-	case "upstreamRetryBaseMs": return cfg.UpstreamRetryBaseMs
-	case "maxInflight": return cfg.MaxInflight
-	case "clientDrainTimeoutMs": return cfg.ClientDrainTimeoutMs
-	case "maxBodyMb": return cfg.MaxBodyMb
-	case "maxToolImageMb": return cfg.MaxToolImageMb
-	case "keepaliveTimeoutMs": return cfg.KeepaliveTimeoutMs
-	case "cliVersion": return cfg.CliVersion
-	case "cliVersionRefreshMs": return cfg.CliVersionRefreshMs
-	case "cliVersionUrl": return cfg.CliVersionUrl
-	case "adminToken": return cfg.AdminToken
+	case "requireAccessKey":
+		return cfg.RequireAccessKey
+	case "webSearchTimeoutMs":
+		return cfg.WebSearchTimeoutMs
+	case "streamIdleMs":
+		return cfg.StreamIdleMs
+	case "nonstreamIdleMs":
+		return cfg.NonstreamIdleMs
+	case "upstreamRetryMax":
+		return cfg.UpstreamRetryMax
+	case "upstreamRetryBaseMs":
+		return cfg.UpstreamRetryBaseMs
+	case "maxInflight":
+		return cfg.MaxInflight
+	case "clientDrainTimeoutMs":
+		return cfg.ClientDrainTimeoutMs
+	case "maxBodyMb":
+		return cfg.MaxBodyMb
+	case "maxToolImageMb":
+		return cfg.MaxToolImageMb
+	case "keepaliveTimeoutMs":
+		return cfg.KeepaliveTimeoutMs
+	case "cliVersion":
+		return cfg.CliVersion
+	case "cliVersionRefreshMs":
+		return cfg.CliVersionRefreshMs
+	case "cliVersionUrl":
+		return cfg.CliVersionUrl
+	case "adminToken":
+		return cfg.AdminToken
 	}
 	return nil
 }
@@ -435,12 +557,16 @@ func readConfigFile() map[string]any {
 	}
 	var v any
 	if err := json.Unmarshal(b, &v); err != nil {
-		mu.Lock(); parseErr = err.Error(); mu.Unlock()
+		mu.Lock()
+		parseErr = err.Error()
+		mu.Unlock()
 		return map[string]any{}
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
-		mu.Lock(); parseErr = "config.json 不是 JSON 对象"; mu.Unlock()
+		mu.Lock()
+		parseErr = "config.json 不是 JSON 对象"
+		mu.Unlock()
 		return map[string]any{}
 	}
 	return m
@@ -448,13 +574,15 @@ func readConfigFile() map[string]any {
 
 // ParseError 返回最近一次 config.json 解析错误。
 func ParseError() string {
-	mu.Lock(); defer mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 	return parseErr
 }
 
 // Source 返回字段来源：file / env / default。
 func Source(key string) string {
-	mu.Lock(); defer mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 	if s, ok := sources[key]; ok && s != "" {
 		return s
 	}
@@ -578,7 +706,9 @@ func Init(root string) (createdAdminToken bool) {
 		}
 		next["adminToken"] = cfg.AdminToken
 		if err := writeConfigFile(next); err == nil {
-			mu.Lock(); sources["adminToken"] = "file"; mu.Unlock()
+			mu.Lock()
+			sources["adminToken"] = "file"
+			mu.Unlock()
 		}
 	}
 	applyRuntime(cfg)
@@ -607,13 +737,13 @@ func writeConfigFile(values map[string]any) error {
 // ── 字段校验规则 ──
 
 type fieldRule struct {
-	kind     string // int | number | bool | enum | url | proxyUrl | adminToken | string
-	min      int
-	max      int
-	hasMin   bool
-	hasMax   bool
-	values   []string
-	restart  bool
+	kind    string // int | number | bool | enum | url | proxyUrl | adminToken | string
+	min     int
+	max     int
+	hasMin  bool
+	hasMax  bool
+	values  []string
+	restart bool
 }
 
 var fieldRules = map[string]fieldRule{
@@ -637,6 +767,7 @@ var fieldRules = map[string]fieldRule{
 	"modelPlanFilter":        {kind: "bool"},
 	"modelPlanOverride":      {kind: "enum", values: []string{"", "go", "goat", "pro", "provider", "max"}},
 	"modelPlanOverrides":     {kind: "planOverrides"},
+	"requireAccessKey":       {kind: "bool"},
 	"webSearchTimeoutMs":     {kind: "int", min: 1, hasMin: true},
 	"streamIdleMs":           {kind: "int", min: 1, hasMin: true},
 	"nonstreamIdleMs":        {kind: "int", min: 1, hasMin: true},

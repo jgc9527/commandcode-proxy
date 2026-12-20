@@ -27,9 +27,9 @@ type loginAttempt struct {
 }
 
 var (
-	mu             sync.Mutex
-	sessions       = map[string]session{}
-	loginAttempts  = map[string]loginAttempt{}
+	mu            sync.Mutex
+	sessions      = map[string]session{}
+	loginAttempts = map[string]loginAttempt{}
 )
 
 func sha256Bytes(s string) []byte {

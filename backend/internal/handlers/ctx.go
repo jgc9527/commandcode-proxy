@@ -11,23 +11,24 @@ import (
 
 	"ccp-console/internal/httpx"
 	"ccp-console/internal/logging"
+	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/telemetry"
 	"ccp-console/internal/util"
 )
 
 // ResState 是挂在请求上的遥测状态（对应 Node 的 res._ccp* 字段）。
 type ResState struct {
-	ParsedBody   map[string]any
-	Usage        UsageInfo
-	Outcome      string
-	Retries      int
-	ErrorType    string
-	status       int
-	bytesOut     int
-	firstByteAt  int64
-	headersSent  bool
-	startedAt    int64
-	mu           sync.Mutex
+	ParsedBody  map[string]any
+	Usage       UsageInfo
+	Outcome     string
+	Retries     int
+	ErrorType   string
+	status      int
+	bytesOut    int
+	firstByteAt int64
+	headersSent bool
+	startedAt   int64
+	mu          sync.Mutex
 }
 
 // UsageInfo 是遥测 usage。
@@ -171,11 +172,14 @@ func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 			v := float64(st.firstByteAt - st.startedAt)
 			ttft = &v
 		}
-		apiKey := httpx.GetAPIKeyOrConfig(r.Header)
+		apiKey := httpx.GetAPIKeyOrConfig(r)
 		keyID := ""
-		if apiKey != "" {
+		if id := AccessKeyID(r); id != "" {
+			keyID = id
+		} else if apiKey != "" {
 			keyID = util.KeyIDOf(apiKey)
 		}
+		proxykeys.AddTokens(r, st.Usage.InputTokens, st.Usage.OutputTokens)
 		telemetry.RecordRequest(telemetry.Incoming{
 			Protocol: protocol, Model: model, Stream: stream, Status: status, Outcome: outcome,
 			ErrorType: errorType, LatencyMs: float64(time.Now().UnixMilli() - st.startedAt), TTFTMs: ttft,
