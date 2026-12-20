@@ -141,6 +141,7 @@ ccp-console/
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
+- `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
@@ -174,7 +175,7 @@ ccp-console/
 
 模型目录按套餐区分：内置快照（114 个模型 → 最低可用套餐 `Go < GOAT < Pro < Provider < Max`，来源同参考实现 `KNOWN_PLANS`）标注每个模型，当前套餐由订阅 `planId` 前缀识别（`individual-go` / `individual-go-v1` / `individual-goat` / `individual-pro` / `individual-pro-v1` / `individual-provider` / `individual-max` / `individual-ultra` / `teams-pro`）。判定规则全部 fail-open：未知套餐、未知模型、接口失败都按可用处理；已购或赠送余额 > 0 时放开全部模型（与服务端最终裁决一致）。
 
-- 「模型」页：套餐卡（名称 / 来源 / 可用数）、「全部 / 当前套餐可用」切换、每行「最低套餐」Tag 与「可用 / 套餐外 / 免费 / 未收录」状态、「模型列表配置」抽屉（`modelPlanFilter`、`modelPlanOverride`、`modelPlanOverrides` 覆盖表）。
+- 「模型」页：套餐卡（名称 / 来源 / 可用数）、「全部 / 当前套餐可用」切换、每行「最低套餐」Tag 与「可用 / 套餐外 / 免费 / 未收录」状态、「模型列表配置」抽屉（`modelPlanFilter`、`modelPlanOverride`、`modelPlanOverrides` 覆盖表）。目录来自匿名的 `GET {apiBase}/provider/v1/models?view=client`（不需要账号密钥）；打开「模型」页或 `/v1/models` 缓存过期时会自动拉取，失败则回退内置列表并在页面显示具体原因（网络、HTTP 状态、响应格式），点「立即刷新」可重试。
 - `GET /v1/models`：默认输出完整目录（条目新增 `tier` / `tierLabel` / `free` 字段，旧字段不变）；`modelPlanFilter=true` 且能识别当前套餐时只输出可用模型；请求自带 API 密钥时按该密钥对应的套餐（无法识别则不缓存过滤，异步预热后生效）。
 
 ## 代理访问密钥（sk-ccp-…）
@@ -188,13 +189,34 @@ ccp-console/
 - 错误语义：超限 429（`quota_exceeded` / `rpm_exceeded` + `Retry-After`）；模型不在白名单 403（`model_not_allowed`）；无效/撤销 401（`invalid_api_key` / `key_revoked`）；未绑定 Command Code 账号时使用访问密钥 503（`no_account`）。`/v1/messages` 用 Anthropic 错误形状，其余用 OpenAI 形状。
 - 客户端示例：`curl http://127.0.0.1:3050/v1/chat/completions -H "Authorization: Bearer sk-ccp-…" -H "Content-Type: application/json" -d '{…}'`。
 
+## 自更新（检测 → 下载 → 重启）
+
+控制台会定期检查 GitHub Release（默认 `jgc9527/commandcode-proxy`）。发现新版本时，登录后的任意页面会自动弹出更新窗口（每个版本只自动弹一次；也可在「配置 · 版本与更新」手动检查）：
+
+1. 按当前平台选择发布资产（`ccp-console-windows-x64.exe` / `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `ccp-console-darwin-arm64`）；
+2. 下载到可执行文件旁并校验发布附带的 `checksums.txt`（SHA-256）；
+3. 备份旧二进制（Windows 重命名为 `<exe>.old`，Unix 复制一份）后原子替换；
+4. 启动新进程（带 `CCP_UPDATE_RESTART=1`，在旧端口释放前重试监听），关闭当前监听并退出；下次启动会清理 `.old` / `.new` 残留。
+
+- 更新由控制台进程自身完成，要求运行用户对可执行文件所在目录有写权限；容器/系统服务部署时容器内替换不会改变宿主镜像，建议仍通过镜像或服务管理器升级。
+- 更新后服务会重启；控制台会话保存在内存中，需要重新登录（`adminToken` 不变）。
+- 校验失败或资产缺失会保留旧二进制并返回错误，不会覆盖；GitHub API 不可达时只记录检查错误，不影响代理运行。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CC_UPDATE_DISABLE` | — | 设为 `1` 时关闭更新检查与自更新（界面只显示禁用提示） |
+| `CC_UPDATE_REPO` | `jgc9527/commandcode-proxy` | GitHub 仓库（owner/name） |
+| `CC_UPDATE_API_BASE` | `https://api.github.com` | GitHub API 基址（测试/镜像） |
+| `CC_UPDATE_INTERVAL_MS` | `21600000`（6h） | 后台检查间隔；`0` = 只在打开页面 / 手动检查时检查 |
+| `CC_UPDATE_NO_RESTART` | — | 测试用：只下载/校验/替换，不重启 |
+
 ## 构建
 
 ```bash
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（201 个测试，启动 Go 二进制 + loopback mock 上游）
+npm test             # node --test test/*.test.mjs（207 个测试，启动 Go 二进制 + loopback mock 上游）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```

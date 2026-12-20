@@ -68,6 +68,7 @@ type ModelCatalog struct {
 var (
 	catalogMu    sync.Mutex
 	modelCatalog *ModelCatalog
+	catalogErr   string
 )
 
 var catalogVersionRe = regexp.MustCompile(`^[\x21\x23-\x7e]+$`)
@@ -79,6 +80,19 @@ func GetModelCatalog() *ModelCatalog {
 	return modelCatalog
 }
 
+// CatalogError 返回最近一次目录拉取失败原因；最近一次拉取成功时为空。
+func CatalogError() string {
+	catalogMu.Lock()
+	defer catalogMu.Unlock()
+	return catalogErr
+}
+
+func setCatalogError(msg string) {
+	catalogMu.Lock()
+	catalogErr = msg
+	catalogMu.Unlock()
+}
+
 // FetchModels 对应 fetchModels：带缓存/条件请求。
 func FetchModels(apiKey string) []Model {
 	cfg := config.Get()
@@ -88,19 +102,24 @@ func FetchModels(apiKey string) []Model {
 	if cached != nil && time.Now().UnixMilli()-cached.FetchedAt < int64(cfg.ModelRefreshIntervalMs) {
 		return cached.Models
 	}
-	if apiKey == "" || !cfg.UseProviderModels {
+	if !cfg.UseProviderModels {
+		setCatalogError("")
 		return BuiltinModels
 	}
+	// 目录端点公开（不需要账号密钥）；密钥仅用于调用方触发刷新。
+	_ = apiKey
+	// 注意：ctx 必须覆盖到响应体读完，否则 HTTP 客户端会取消请求导致正文被截断。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	fetchCatalog := func(version string) (*upstream.UpstreamResponse, error) {
-		headers := map[string]string{"accept": "application/json"}
+		headers := map[string]string{"accept": "application/json", "accept-encoding": "identity"}
 		if version != "" {
 			headers["if-none-match"] = `"` + version + `"`
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		return upstream.UpstreamFetch(ctx, "GET", cfg.APIBase+"/provider/v1/models?view=client", headers, nil)
 	}
 	fail := func(err error) []Model {
+		setCatalogError(err.Error())
 		logging.Log("warn", "Provider models fetch failed", map[string]any{
 			"error": err.Error(), "fallback": fallbackLabel(cached),
 		})
@@ -125,6 +144,7 @@ func FetchModels(apiKey string) []Model {
 			catalogMu.Lock()
 			if modelCatalog == cached {
 				cached.FetchedAt = time.Now().UnixMilli()
+				catalogErr = ""
 			}
 			m := modelCatalog.Models
 			catalogMu.Unlock()
@@ -139,8 +159,11 @@ func FetchModels(apiKey string) []Model {
 		_ = resp.Body.Close()
 		return fail(fmt.Errorf("HTTP %d", resp.Status))
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	_ = resp.Body.Close()
+	if readErr != nil {
+		return fail(fmt.Errorf("读取目录失败：%w", readErr))
+	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return fail(err)
@@ -178,6 +201,7 @@ func FetchModels(apiKey string) []Model {
 		return m
 	}
 	modelCatalog = &ModelCatalog{Models: models, Version: ver, FetchedAt: time.Now().UnixMilli()}
+	catalogErr = ""
 	catalogMu.Unlock()
 	logging.Log("info", "Fetched models from Provider API", map[string]any{"count": len(models), "catalogVersion": ver})
 	return models

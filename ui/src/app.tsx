@@ -9,6 +9,7 @@ import defaultSettings from '../config/defaultSettings';
 import zhMessages from './locales/zh-CN';
 import { errorConfig } from './requestErrorConfig';
 import { LoginStageHost } from './components/login/LoginStage';
+import { UpdateNoticeHost } from './components/update/UpdateNotice';
 import { api } from './services/admin';
 import { loginPath, stripBase } from './utils/route';
 
@@ -140,6 +141,7 @@ export function dataflowProvider(container: React.ReactNode) {
     <>
       {container}
       <LoginStageHost />
+      <UpdateNoticeHost />
     </>
   );
 }

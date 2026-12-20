@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Card, Input, InputNumber, Modal, Select, Switch, Tabs, Tag, message, theme } from 'antd';
 import { EyeInvisibleOutlined, EyeTwoTone, ThunderboltOutlined } from '@ant-design/icons';
 import { api, type ConfigSnapshot } from '@/services/admin';
+import { UpdateCard } from '@/components/update/UpdateNotice';
 
 type FieldDef = {
   key: string; label: string; desc: string; tab: string;
@@ -160,6 +161,7 @@ export default function SettingsPage() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {ctx}
+      <UpdateCard />
       <Alert type="info" showIcon title={<span>保存后立即写入 <span style={{ fontFamily: 'monospace' }}>config.json</span> 并热生效；带「需重启」标记的字段在下次启动时生效，带「环境变量」标记的字段由环境变量覆写、界面只读。修改指纹盐或伪造项目目录会使全部密钥重新派生设备指纹。</span>} />
       <Tabs activeKey={tab} onChange={setTab} items={TABS.map((t) => ({ key: t.key, label: <span>{t.label}{dirtyByTab.has(t.key) && <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#1677ff', marginLeft: 6, verticalAlign: 'middle' }} />}</span> }))} />
       <Card variant="borderless" styles={{ body: { padding: '6px 24px 2px' } }}>

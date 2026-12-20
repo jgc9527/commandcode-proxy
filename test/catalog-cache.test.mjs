@@ -75,3 +75,62 @@ test('冷启动无有效目录时回退内置列表，不发送无效版本', as
     assert.deepEqual(tags, [undefined, undefined, undefined]);
   });
 });
+
+test('目录响应分片到达时不被取消（回归：请求上下文必须覆盖到读完响应体）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-catalog-slow-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ modelRefreshIntervalMs: 0 }));
+  const s = await setup({
+    cwd: dir,
+    env: { CC_USE_PROVIDER_MODELS: 'true' },
+    onRequest(req, res) {
+      if (req.url !== '/provider/v1/models?view=client') return false;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"catalogVersion":"v1","data":[{"id":"slow/one"}');
+      setTimeout(() => res.end(']}'), 40);
+      return true;
+    },
+  });
+  try {
+    const r = await s.proxy.get('/v1/models', { headers: { Authorization: 'Bearer user_test' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual((await r.json()).data.map((m) => m.id), ['slow/one']);
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('/admin/api/models：目录失败时暴露原因并回退，刷新成功后恢复 provider', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-catalog-admin-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ modelRefreshIntervalMs: 0 }));
+  let mode = 'fail';
+  const s = await setup({
+    cwd: dir,
+    env: { CC_USE_PROVIDER_MODELS: 'true', CC_ADMIN_TOKEN: 'catalog-admin-token' },
+    onRequest(req, res) {
+      if (req.url !== '/provider/v1/models?view=client') return false;
+      if (mode === 'fail') {
+        res.writeHead(503);
+        res.end();
+        return true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ catalogVersion: 'fixed-v1', data: [{ id: 'fixed/one', name: 'Fixed' }] }));
+      return true;
+    },
+  });
+  const auth = { Authorization: 'Bearer catalog-admin-token' };
+  try {
+    const before = await (await fetch(s.proxy.base + '/admin/api/models', { headers: auth })).json();
+    assert.equal(before.source, 'builtin');
+    assert.match(String(before.error), /HTTP 503/);
+    assert.equal(before.models.length > 0, true, '失败时回退内置列表');
+    mode = 'ok';
+    const refresh = await (await s.proxy.post('/admin/api/models/refresh', {}, { ...auth, Origin: s.proxy.base })).json();
+    assert.equal(refresh.ok, true);
+    assert.equal(refresh.source, 'provider');
+    assert.equal(refresh.error, null);
+    assert.equal(refresh.count, 1);
+    const after = await (await fetch(s.proxy.base + '/admin/api/models', { headers: auth })).json();
+    assert.equal(after.source, 'provider');
+    assert.equal(after.error, null);
+    assert.deepEqual(after.models.map((m) => m.id), ['fixed/one']);
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+});

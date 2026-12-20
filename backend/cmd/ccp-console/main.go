@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"ccp-console/internal/logging"
 	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
+	"ccp-console/internal/update"
 	"ccp-console/internal/upstream"
 )
 
@@ -39,6 +42,7 @@ func main() {
 	root := resolveRoot()
 	createdAdminToken := config.Init(root)
 	proxykeys.Init(root)
+	update.Init()
 	cfg := config.Get()
 
 	// 启动即校验 upstreamProxy
@@ -60,6 +64,13 @@ func main() {
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       time.Duration(cfg.KeepaliveTimeoutEff) * time.Millisecond,
 	}
+
+	// 自更新重启时关闭当前监听，让新进程接管端口。
+	update.SetRestartHook(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	})
 
 	ui := admin.UIAvailable()
 	banner := map[string]any{
@@ -93,7 +104,23 @@ func main() {
 	if cfg.APIKey == "" {
 		// 与 Node 版对齐：无 fallback key 时提示（key 走请求头）
 	}
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	var ln net.Listener
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		l, listenErr := net.Listen("tcp", addr)
+		if listenErr == nil {
+			ln = l
+			break
+		}
+		// 自更新启动的新进程会短暂与旧进程争用端口：重试直到旧进程退出。
+		if os.Getenv("CCP_UPDATE_RESTART") != "1" || time.Now().After(deadline) {
+			logging.Log("error", "Server error", map[string]any{"error": listenErr.Error()})
+			os.Exit(1)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 		logging.Log("error", "Server error", map[string]any{"error": err.Error()})
 		os.Exit(1)
 	}

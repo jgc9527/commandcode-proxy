@@ -235,6 +235,12 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 		httpx.SendJSON(w, 200, rec)
+	case path == "/admin/api/update" && method == "GET":
+		handleUpdateInfo(w, r)
+	case path == "/admin/api/update/status" && method == "GET":
+		handleUpdateStatus(w, r)
+	case path == "/admin/api/update/apply" && method == "POST":
+		handleUpdateApply(w, r)
 	case path == "/admin/api/access-keys" && method == "GET":
 		handleAccessKeysList(w, r)
 	case path == "/admin/api/access-keys" && method == "POST":
@@ -288,7 +294,7 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			fetchedAt = cat.FetchedAt
 			count = len(cat.Models)
 		}
-		httpx.SendJSON(w, 200, map[string]any{"ok": true, "error": nil, "source": source, "version": version, "fetchedAt": fetchedAt, "count": count})
+		httpx.SendJSON(w, 200, map[string]any{"ok": handlers.CatalogError() == "", "error": catalogErrorValue(), "source": source, "version": version, "fetchedAt": fetchedAt, "count": count})
 	case path == "/admin/api/config" && method == "GET":
 		httpx.SendJSON(w, 200, config.Snapshot())
 	case path == "/admin/api/config" && method == "PUT":
@@ -432,6 +438,13 @@ func handleEvents(w http.ResponseWriter, r *http.Request) {
 // 查询参数：?plan=all|go|goat|pro|provider|max 预览指定套餐；?available=1 只返回可用模型。
 func buildModelsPayload(q url.Values) map[string]any {
 	cfg := config.Get()
+	// 打开「模型」页时若目录缺失或已过期，主动拉取一次（端点公开，无需账号密钥）。
+	if cfg.UseProviderModels {
+		cur := handlers.GetModelCatalog()
+		if cur == nil || cfg.ModelRefreshIntervalMs <= 0 || time.Now().UnixMilli()-cur.FetchedAt >= int64(cfg.ModelRefreshIntervalMs) {
+			handlers.FetchModels(cfg.APIKey)
+		}
+	}
 	cat := handlers.GetModelCatalog()
 	models := handlers.BuiltinModels
 	source := "builtin"
@@ -488,7 +501,7 @@ func buildModelsPayload(q url.Values) map[string]any {
 	return map[string]any{
 		"source": source, "version": version, "fetchedAt": fetchedAt,
 		"refreshIntervalMs": cfg.ModelRefreshIntervalMs, "useProviderModels": cfg.UseProviderModels,
-		"error": nil, "usePlanFilter": cfg.ModelPlanFilter,
+		"error": catalogErrorValue(), "usePlanFilter": cfg.ModelPlanFilter,
 		"plan": planInfo, "tiers": plan.Tiers(),
 		"models": out,
 		"counts": map[string]any{"total": len(annotated), "available": available, "unknown": unknown},
@@ -499,4 +512,12 @@ func buildModelsPayload(q url.Values) map[string]any {
 func accessKeysOverview() map[string]any {
 	total, active := proxykeys.Summary()
 	return map[string]any{"total": total, "active": active, "required": config.Get().RequireAccessKey}
+}
+
+// catalogErrorValue 把目录错误转成 JSON 值（无错误时为 null）。
+func catalogErrorValue() any {
+	if msg := handlers.CatalogError(); msg != "" {
+		return msg
+	}
+	return nil
 }

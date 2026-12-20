@@ -126,6 +126,18 @@ export interface AccessKeysPayload { items: AccessKeyItem[]; count: number; acti
 
 export interface AccessKeyCreateResult { ok: true; key: string; item: AccessKeyItem }
 
+export interface UpdateInfo {
+  currentVersion: string; latestVersion?: string; updateAvailable: boolean;
+  releaseName?: string; releaseUrl?: string; notes?: string; publishedAt?: string;
+  checkedAt: number; assetName?: string; assetSize?: number; platform: string;
+  canApply: boolean; disabled: boolean; error?: string;
+}
+
+export interface UpdateStatus {
+  phase: 'idle' | 'downloading' | 'verifying' | 'applying' | 'restarting' | 'done' | 'error';
+  downloaded: number; total: number; targetVersion?: string; error?: string;
+}
+
 export interface LogEntry { seq: number; ts: string; level: string; msg: string; data?: unknown }
 
 export interface KeyState {
@@ -238,6 +250,10 @@ export const api = {
   updateAccessKey: (id: string, body: { name?: string; models?: string[]; limits?: AccessKeyLimits }) => req<{ ok: true; item: AccessKeyItem }>('PUT', `/admin/api/access-keys/${id}`, body),
   deleteAccessKey: (id: string) => req<{ ok: true }>('DELETE', `/admin/api/access-keys/${id}`),
   accessKeyAction: (id: string, action: 'revoke' | 'rotate' | 'reset-usage') => req<{ ok: true; item?: AccessKeyItem; key?: string }>('POST', `/admin/api/access-keys/${id}/${action}`, {}),
+  // 自更新
+  updateInfo: (refresh = false) => req<UpdateInfo>('GET', '/admin/api/update' + (refresh ? '?refresh=1' : '')),
+  updateApply: () => req<{ ok: true; targetVersion?: string }>('POST', '/admin/api/update/apply', {}),
+  updateStatus: () => req<UpdateStatus>('GET', '/admin/api/update/status'),
 };
 
 /** SSE 事件流：断线指数退避重连。返回关闭函数。 */

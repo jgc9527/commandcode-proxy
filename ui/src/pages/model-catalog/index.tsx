@@ -124,14 +124,20 @@ export default function ModelsPage() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
       {ctx}
       {data && data.source !== 'provider' && (
-        <Alert type="warning" showIcon title={'Provider 目录不可用，当前使用' + (data.useProviderModels ? '内置回退列表' : '内置列表（动态模型列表已关闭）') + '。'} />
+        <Alert
+          type="warning" showIcon
+          title={'Provider 目录不可用，当前使用' + (data.useProviderModels ? '内置回退列表' : '内置列表（动态模型列表已关闭）') + '。'}
+          description={data.useProviderModels && data.error ? '原因：' + data.error + '。检查网络/上游代理后点「立即刷新」重试。' : undefined}
+        />
       )}
       <Row gutter={[24, 24]}>
         <Col xs={24} md={6}>
           <div style={{ background: token.colorBgContainer, borderRadius: 8, padding: '18px 24px', height: '100%' }}>
             <div style={{ fontSize: 13, color: token.colorTextTertiary }}>目录来源</div>
             <div style={{ marginTop: 6 }}><span style={{ fontSize: 13, padding: '3px 10px', borderRadius: 4, background: sourceColor + '1a', color: sourceColor, fontWeight: 500 }}>{sourceLabel}</span></div>
-            <div style={{ fontSize: 12, color: token.colorTextTertiary, marginTop: 6 }}>{data?.fetchedAt ? fmtAgo(data.fetchedAt) + '刷新' : '尚未从 Provider 拉取'} · 每 {Math.round((data?.refreshIntervalMs || 0) / 60000)} 分钟自动刷新</div>
+            <div style={{ fontSize: 12, color: token.colorTextTertiary, marginTop: 6 }}>
+              {data?.fetchedAt ? fmtAgo(data.fetchedAt) + '刷新' : '尚未从 Provider 拉取'} · {(data?.refreshIntervalMs || 0) <= 0 ? '每次打开时自动拉取' : '每 ' + Math.round((data?.refreshIntervalMs || 0) / 60000) + ' 分钟自动刷新'}
+            </div>
           </div>
         </Col>
         <Col xs={24} md={6}>

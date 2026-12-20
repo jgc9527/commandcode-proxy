@@ -96,7 +96,7 @@ export async function startMockUpstream(opts = {}) {
 }
 
 /** 在临时 cwd 中启动代理（复刻真实部署：proxy.mjs 与 config.json 同目录）。 */
-export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
+export async function startProxy({ upstreamPort, env = {}, cwd, bin: binOverride } = {}) {
   const port = await allocPort();
   const logs = [];
   // 自建的临时工作目录用完必须删；调用方传了 cwd 则由调用方负责。
@@ -107,7 +107,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
     copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
   }
   // 可执行文件：优先 CCP_BIN；否则 backend/bin/ccp-console[.exe]（npm test 前先 go build 或 npm run build:go）
-  const bin = process.env.CCP_BIN || join(REPO, 'backend', 'bin', process.platform === 'win32' ? 'ccp-console.exe' : 'ccp-console');
+  const bin = binOverride || process.env.CCP_BIN || join(REPO, 'backend', 'bin', process.platform === 'win32' ? 'ccp-console.exe' : 'ccp-console');
   const child = spawn(bin, [], {
     cwd: workdir,
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
