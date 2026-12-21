@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { theme } from 'antd';
 import type { Overview } from '@/services/admin';
 import { fmtUptime } from './kit';
@@ -13,7 +13,6 @@ import { createRailFx, type LaneKey, type RailFx } from './railFx';
  */
 export interface RailEvent { id: string; protocol: string; outcome: string }
 
-const LANE_KEYS: LaneKey[] = ['chat', 'responses', 'messages'];
 const laneOf = (protocol: string): LaneKey => (protocol === 'responses' ? 'responses' : protocol === 'messages' ? 'messages' : 'chat');
 
 export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEvent | null }> = ({ ov, port, event }) => {
@@ -197,7 +196,7 @@ export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEv
             <text x="872" y="104" style={{ fontFamily: 'monospace', fontSize: 11, fill: v.text3 }}>v{up?.version || '1.96.2'} · {ov?.models?.count ?? 0} 模型</text>
           </svg>
           {/* 粒子层：与 SVG 同尺寸叠放，不拦截鼠标 */}
-          <canvas ref={canvasRef} data-testid="rail-particles" aria-hidden="true"
+          <canvas ref={canvasRef} data-testid="rail-particles" role="presentation"
             style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }} />
         </div>
       </div>
