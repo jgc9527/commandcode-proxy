@@ -54,7 +54,7 @@ func isFsWriteError(err error) bool {
 }
 
 // restartMode 返回替换完成后的重启方式：
-// systemd 下退出非零码交给 systemd（Restart=on-failure）重启；
+// systemd 下退出非零码交给 systemd（Restart=always / on-failure）重启；
 // 其余环境默认拉起新进程后退出。
 func restartMode() string {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("CCP_UPDATE_RESTART_MODE"))); v != "" {

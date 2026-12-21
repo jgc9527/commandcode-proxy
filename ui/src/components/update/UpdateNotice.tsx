@@ -145,7 +145,7 @@ export const UpdateCard: React.FC = () => {
       </div>
       {info?.disabled && <Alert style={{ marginTop: 12 }} type="info" showIcon title="自更新已通过 CC_UPDATE_DISABLE 关闭（仍可查看版本与发布信息）。" />}
       {info?.error && <Alert style={{ marginTop: 12 }} type="warning" showIcon title={'最近一次检查失败：' + info.error} />}
-      {error && <Alert style={{ marginTop: 12 }} type="error" showIcon title={error} />}
+      {error && <Alert style={{ marginTop: 12 }} type="error" showIcon title={error} description={error.includes('重启超时') ? <span>Linux systemd 部署请确认 unit 中为 <code>Restart=always</code>（旧版安装脚本写入的是 <code>Restart=on-failure</code>）：重新运行安装脚本即可修复 unit，或手动执行 <code>sudo systemctl restart ccp-console</code>。</span> : undefined} />}
       {info?.updateAvailable && (
         <Alert
           style={{ marginTop: 12 }} type="info" showIcon

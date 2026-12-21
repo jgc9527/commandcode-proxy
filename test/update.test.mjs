@@ -300,3 +300,76 @@ test('自更新：启动时清理上次残留的 .old / .new', async () => {
     rmSync(s.cfgDir, { recursive: true, force: true });
   }
 });
+
+test('自更新：systemd 重启模式退出非零码（旧进程关闭监听后以 1 退出，交给 Restart 策略拉起新版本）', async () => {
+  const bin = copyBinary();
+  const release = await startReleaseServer({ version: 'v9.9.9', payload: readFileSync(bin.dst) });
+  const s = await startUpdateProxy({ release, bin, env: { CC_UPDATE_NO_RESTART: '0', CCP_UPDATE_RESTART_MODE: 'systemd' } });
+  try {
+    const applied = await applyUpdate(s.proxy);
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    const exited = await new Promise((resolve) => {
+      if (s.proxy.child.exitCode !== null) { resolve({ code: s.proxy.child.exitCode }); return; }
+      s.proxy.child.once('exit', (code, signal) => resolve({ code, signal }));
+      setTimeout(() => resolve({ timeout: true }), 15000);
+    });
+    assert.equal(exited.timeout, undefined, '旧进程应在替换完成后自行退出');
+    assert.equal(exited.code, 1, 'systemd 模式必须以非零退出码退出（Restart=on-failure/always 才会拉起新进程）');
+    assert.deepEqual(readFileSync(bin.dst), release.payload, '新二进制已就位');
+  } finally {
+    try { s.proxy.child.kill(); } catch { /* ignore */ }
+    await release.close();
+    rmSync(bin.dir, { recursive: true, force: true });
+    rmSync(s.cfgDir, { recursive: true, force: true });
+  }
+});
+
+test('自更新：spawn 重启模式退出 0 并拉起新进程接管端口', async () => {
+  const bin = copyBinary();
+  const release = await startReleaseServer({ version: 'v9.9.9', payload: readFileSync(bin.dst) });
+  const s = await startUpdateProxy({ release, bin, env: { CC_UPDATE_NO_RESTART: '0', CCP_UPDATE_RESTART_MODE: 'spawn' } });
+  let newPid = 0;
+  try {
+    const applied = await applyUpdate(s.proxy);
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    const exited = await new Promise((resolve) => {
+      if (s.proxy.child.exitCode !== null) { resolve({ code: s.proxy.child.exitCode }); return; }
+      s.proxy.child.once('exit', (code, signal) => resolve({ code, signal }));
+      setTimeout(() => resolve({ timeout: true }), 15000);
+    });
+    assert.equal(exited.timeout, undefined, '旧进程应退出');
+    assert.equal(exited.code, 0, 'spawn 模式旧进程以 0 退出');
+    // 新进程接管同一端口
+    let healthy = false;
+    for (let i = 0; i < 100; i++) {
+      try { const r = await fetch(s.proxy.base + '/health'); if (r.ok) { healthy = true; break; } } catch { /* starting */ }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(healthy, true, '新进程应接管端口并通过健康检查');
+    const sess = await (await fetch(s.proxy.base + '/admin/api/session')).json();
+    assert.equal(typeof sess.version, 'string');
+    // 记录新进程 pid 以便清理（Windows：按端口找监听进程）
+    if (process.platform === 'win32') {
+      try {
+        const { execSync } = await import('node:child_process');
+        const out = execSync('netstat -ano -p tcp', { encoding: 'utf8' });
+        const line = out.split(/\r?\n/).find((l) => l.includes('LISTENING') && l.includes(':' + s.proxy.port + ' '));
+        if (line) newPid = Number(line.trim().split(/\s+/).pop()) || 0;
+      } catch { /* ignore */ }
+    } else {
+      // Unix：按命令行匹配可执行路径找子进程
+      try {
+        const { execSync } = await import('node:child_process');
+        const out = execSync('pgrep -f ' + JSON.stringify(bin.dst) + ' || true', { encoding: 'utf8' });
+        newPid = Number(out.trim().split(/\s+/).find((x) => Number(x) > 0 && Number(x) !== s.proxy.child.pid)) || 0;
+      } catch { /* ignore */ }
+    }
+  } finally {
+    if (newPid) { try { process.kill(newPid); } catch { /* ignore */ } }
+    try { s.proxy.child.kill(); } catch { /* ignore */ }
+    await release.close();
+    await new Promise((r) => setTimeout(r, 300));
+    rmSync(bin.dir, { recursive: true, force: true });
+    rmSync(s.cfgDir, { recursive: true, force: true });
+  }
+});

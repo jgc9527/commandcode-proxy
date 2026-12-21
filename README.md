@@ -230,9 +230,9 @@ ccp-console/
 1. 按当前平台选择发布资产（`ccp-console-windows-x64.exe` / `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `ccp-console-darwin-arm64`）；
 2. 预检可执行文件所在目录可写（只读文件系统 / 权限不足会在下载前直接给出修复提示），下载到可执行文件旁并校验发布附带的 `checksums.txt`（SHA-256）；
 3. 备份旧二进制（Windows 重命名为 `<exe>.old`，Unix 复制一份）后原子替换；
-4. 重启服务：systemd 部署（安装脚本设置 `CCP_UPDATE_RESTART_MODE=systemd`，unit 使用 `Restart=on-failure`）由进程退出非零码交给 systemd 拉起新二进制；其他部署直接启动新进程（带 `CCP_UPDATE_RESTART=1`，在旧端口释放前重试监听）并退出；下次启动会清理 `.old` / `.new` 残留。
+4. 重启服务：systemd 部署（安装脚本设置 `CCP_UPDATE_RESTART_MODE=systemd`，unit 使用 `Restart=always`，正常退出也会重启）由进程退出非零码交给 systemd 拉起新二进制；其他部署直接启动新进程（带 `CCP_UPDATE_RESTART=1`，在旧端口释放前重试监听）并退出；下次启动会清理 `.old` / `.new` 残留。
 
-- 更新由控制台进程自身完成，要求运行用户对可执行文件所在目录有写权限；Linux 一键安装脚本已把 `/opt/ccp-console` 属主设为 `ccp` 并把该目录加入 systemd 的 `ReadWritePaths`。**旧版脚本安装的实例**需重新运行一次安装脚本（`curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash`）修复目录权限与 unit 后，界面内自更新才可用；容器/系统服务部署时容器内替换不会改变宿主镜像，建议仍通过镜像或服务管理器升级。
+- 更新由控制台进程自身完成，要求运行用户对可执行文件所在目录有写权限；Linux 一键安装脚本已把 `/opt/ccp-console` 属主设为 `ccp` 并把该目录加入 systemd 的 `ReadWritePaths`。**旧版脚本安装的实例**需重新运行一次安装脚本（`curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash`）修复目录权限与 unit（`Restart=always`）后，界面内自更新才可用；v2.5.1 及更早版本在 systemd 下自更新后旧进程以 0 退出，`Restart=on-failure` 不会拉起新版本（页面提示「服务重启超时」）——升级到 v2.5.2+ 或重跑安装脚本即可；容器/系统服务部署时容器内替换不会改变宿主镜像，建议仍通过镜像或服务管理器升级。
 - 更新后服务会重启；控制台会话保存在内存中，需要重新登录（`adminToken` 不变）。
 - 校验失败或资产缺失会保留旧二进制并返回错误，不会覆盖；GitHub API 不可达时只记录检查错误，不影响代理运行。
 

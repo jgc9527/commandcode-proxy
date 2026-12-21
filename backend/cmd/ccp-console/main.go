@@ -69,12 +69,16 @@ func main() {
 		IdleTimeout:       time.Duration(cfg.KeepaliveTimeoutEff) * time.Millisecond,
 	}
 
-	// 自更新重启时关闭当前监听，让新进程接管端口。
-	update.SetRestartHook(func() {
+	// 自更新重启：刷盘并关闭当前监听，完成后把退出码交给 main 退出
+	// （systemd 模式为非零退出码，交给 unit 的 Restart 策略拉起新版本；
+	//  spawn 模式为 0，新进程已在端口释放前开始重试监听）。
+	restartExit := make(chan int, 1)
+	update.SetRestartHook(func(code int) {
 		telemetry.Flush()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)
+		restartExit <- code
 	})
 
 	// 信号退出（Ctrl+C / SIGTERM）：先停止接收新连接，再刷盘遥测持久化文件。
@@ -142,6 +146,11 @@ func main() {
 		logging.Log("error", "Server error", map[string]any{"error": err.Error()})
 		os.Exit(1)
 	}
+	// Serve 因 Shutdown 返回：
+	//   - 自更新重启：等待重启回调完成刷盘与关闭监听，再以约定退出码退出
+	//     （systemd 模式下必须非零退出码，Restart 策略才会拉起新版本）；
+	//   - 信号退出：信号处理协程刷盘后自行 os.Exit(0)，这里等待即可。
+	os.Exit(<-restartExit)
 }
 
 func ccVersionLabel() string {

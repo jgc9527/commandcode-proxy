@@ -105,12 +105,13 @@ var (
 	status     = Status{Phase: "idle"}
 	checking   bool
 	applying   bool
-	restartFn  func()
+	restartFn  func(code int)
 	httpClient = &http.Client{Timeout: 20 * time.Second}
 )
 
-// SetRestartHook 注册关闭当前监听的回调（由 main 注入 server.Shutdown）。
-func SetRestartHook(fn func()) {
+// SetRestartHook 注册重启回调（由 main 注入：记录退出码 code、刷盘并关闭监听；
+// main 的 Serve 返回后按 code 退出进程）。
+func SetRestartHook(fn func(code int)) {
 	mu.Lock()
 	restartFn = fn
 	mu.Unlock()
@@ -453,7 +454,7 @@ func runApply(target string) {
 	}
 	setPhase("restarting", assetSize, assetSize, "")
 	if restartMode() == "systemd" {
-		// systemd 服务由 Restart=on-failure 托管：直接退出非零码，由 systemd 拉起新二进制。
+		// systemd 服务由 Restart=always 托管：直接退出非零码，由 systemd 拉起新二进制。
 		// 自行 spawn 的子进程仍留在服务 cgroup 内，会随主进程退出被 systemd 清理。
 		logging.Log("info", "Self update applied, exiting for systemd restart", map[string]any{"version": target})
 		shutdownAndExit(1)
@@ -468,14 +469,16 @@ func runApply(target string) {
 }
 
 // shutdownAndExit 关闭当前监听并刷盘后退出；code=1 用于通知 systemd 重启服务。
+// hook 完成刷盘与关闭监听后通知 main 以 code 退出；这里的 os.Exit(code) 只是兜底
+// （hook 未注册或 main 未能接管时）。
 func shutdownAndExit(code int) {
 	mu.Lock()
 	hook := restartFn
 	mu.Unlock()
 	time.Sleep(300 * time.Millisecond)
 	if hook != nil {
-		hook()
-		time.Sleep(500 * time.Millisecond)
+		hook(code)
+		time.Sleep(5 * time.Second)
 	}
 	os.Exit(code)
 }

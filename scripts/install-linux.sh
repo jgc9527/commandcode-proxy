@@ -249,7 +249,7 @@ Environment=PORT=${PORT}
 Environment=HOST=${HOST}
 Environment=CCP_UPDATE_RESTART_MODE=systemd
 ExecStart=${INSTALL_DIR}/${BIN_NAME}
-Restart=on-failure
+Restart=always
 RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
