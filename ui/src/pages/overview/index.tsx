@@ -4,7 +4,7 @@ import { InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Link } from '@umijs/max';
 import { api, type AccountUsage, type Overview, type RequestRecord } from '@/services/admin';
 import { useAdminEvents } from '@/hooks/useAdminEvents';
-import { SignalRail } from '@/components/SignalRail';
+import { SignalRail, type RailEvent } from '@/components/SignalRail';
 import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtAgo, fmtCompact, fmtMs, fmtNum, fmtTime } from '@/components/kit';
 
 const KPI: React.FC<{ title: string; hint?: React.ReactNode; total: React.ReactNode; children?: React.ReactNode; footerLabel: string; footerValue: React.ReactNode }> = ({ title, hint, total, children, footerLabel, footerValue }) => (
@@ -153,6 +153,7 @@ export default function OverviewPage() {
   const [ov, setOv] = useState<Overview | null>(null);
   const [recent, setRecent] = useState<RequestRecord[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [railEvent, setRailEvent] = useState<RailEvent | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -164,7 +165,10 @@ export default function OverviewPage() {
   useEffect(() => { load(); const t = setInterval(() => { api.overview().then(setOv).catch(() => {}); }, 5000); return () => clearInterval(t); }, [load]);
   const connected = useAdminEvents({
     onMetrics: (m) => setOv(m),
-    onRequest: (r) => setRecent((cur) => [r, ...cur].slice(0, 60)),
+    onRequest: (r) => {
+      setRecent((cur) => [r, ...cur].slice(0, 60));
+      setRailEvent({ id: r.id, protocol: r.protocol, outcome: r.outcome });
+    },
   });
 
   const retryTotal = ov?.retry?.rewinds ?? 0;
@@ -185,7 +189,7 @@ export default function OverviewPage() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-      <SignalRail ov={ov || undefined} port={window.location.port || '3050'} />
+      <SignalRail ov={ov || undefined} port={window.location.port || '3050'} event={railEvent} />
 
       <Row gutter={[24, 24]}>
         <Col xs={24} sm={12} xl={6}>
