@@ -115,10 +115,87 @@ test('修改指纹盐会使 keyStateStore 清空（指纹重新派生）', async
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('遥测：请求环记录元数据（模型/耗时/tokens/outcome）、筛选、单条详情', async () => {
+test('遥测：按时间范围（from/to）筛选请求记录；total 不受 limit/before 影响；非法参数 400', async () => {
   const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN } });
   try {
-    const r = await s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false }, { Authorization: 'Bearer user_abcdef123' });
+    // 调 4 条请求，每条之间留间隔，让 ts 有明显先后
+    const t0 = Date.now();
+    const marks = [];
+    for (let i = 0; i < 4; i++) {
+      const r = await s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi ' + i }], stream: false }, { Authorization: 'Bearer user_abcdef123' });
+      assert.equal(r.status, 200);
+      marks.push([t0, Date.now()]);
+      await new Promise((res) => setTimeout(res, 40));
+    }
+    await new Promise((res) => setTimeout(res, 80));
+    const all = await admin(s, '/admin/api/requests');
+    assert.equal(all.body.items.length, 4);
+    assert.equal(all.body.total, 4, '列表返回满足筛选条件的总数');
+    const ts = all.body.items.map((x) => x.ts).reverse(); // 旧 → 新
+    assert.ok(ts[0] <= ts[1] && ts[1] <= ts[2] && ts[2] <= ts[3], '记录时间单调不减');
+    const ids = all.body.items.map((x) => x.id); // 新 → 旧
+
+    // 毫秒时间戳闭区间：只取中间两条（第 2、3 条，按旧→新）
+    const mid = `${ts[1]},${ts[2]}`;
+    const r1 = await admin(s, `/admin/api/requests?from=${ts[1]}&to=${ts[2]}`);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(r1.body.items.map((x) => x.ts), [ts[2], ts[1]], '倒序返回且只含区间内记录');
+    assert.equal(r1.body.total, 2);
+
+    // 单边：from 含第一条之后（≥ ts[1]）→ 3 条；to 含 ≤ ts[2] → 3 条
+    assert.equal((await admin(s, `/admin/api/requests?from=${ts[1]}`)).body.total, 3);
+    assert.equal((await admin(s, `/admin/api/requests?to=${ts[2]}`)).body.total, 3);
+    // 边界：from = to = ts[1] 恰好命中 1 条（闭区间）
+    const exact = await admin(s, `/admin/api/requests?from=${ts[1]}&to=${ts[1]}`);
+    assert.equal(exact.body.total, 1);
+    assert.equal(exact.body.items[0].ts, ts[1]);
+
+    // limit / before 不改变 total，只截断 items
+    const lim = await admin(s, `/admin/api/requests?limit=2&from=${ts[1]}`);
+    assert.equal(lim.body.items.length, 2);
+    assert.equal(lim.body.total, 3, 'total 仍是全部命中数');
+    assert.deepEqual(lim.body.items.map((x) => x.id), [ids[0], ids[1]]);
+    const before = await admin(s, `/admin/api/requests?limit=1&before=${ids[1]}&from=${ts[1]}`);
+    assert.equal(before.body.items.length, 1);
+    assert.equal(before.body.items[0].id, ids[2], 'before 游标从该条之后继续倒序');
+    assert.equal(before.body.total, 3, 'before 不改变 total');
+
+    // 时间范围与其它筛选组合
+    const noneOutcome = await admin(s, `/admin/api/requests?from=${ts[1]}&to=${ts[2]}&outcome=error`);
+    assert.equal(noneOutcome.body.total, 0);
+    assert.equal((await admin(s, `/admin/api/requests?from=${ts[1]}&protocol=messages`)).body.total, 0);
+    // 没有记录落在未来的区间
+    assert.equal((await admin(s, `/admin/api/requests?from=${ts[3] + 60000}`)).body.total, 0);
+    // 区间外（to < 最早记录）为空
+    assert.equal((await admin(s, `/admin/api/requests?to=${ts[0] - 1}`)).body.total, 0);
+
+    // ISO 字符串（RFC3339 与纯日期）与服务端解析一致
+    const iso = await admin(s, `/admin/api/requests?from=${encodeURIComponent(new Date(ts[1]).toISOString())}&to=${encodeURIComponent(new Date(ts[2]).toISOString())}`);
+    assert.equal(iso.status, 200);
+    assert.equal(iso.body.total, 2);
+    const today = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    const dateStr = `${today.getFullYear()}-${p(today.getMonth() + 1)}-${p(today.getDate())}`;
+    const wholeDay = await admin(s, `/admin/api/requests?from=${dateStr}&to=${dateStr}`);
+    assert.equal(wholeDay.status, 200);
+    assert.equal(wholeDay.body.total, 4, '纯日期 from/to 都覆盖当天 00:00:00–23:59:59.999');
+
+    // 非法参数 400（不传给遥测层静默忽略）
+    assert.equal((await admin(s, '/admin/api/requests?from=abc')).status, 400);
+    assert.equal((await admin(s, '/admin/api/requests?to=not-a-date')).status, 400);
+    assert.equal((await admin(s, '/admin/api/requests?from=-5')).status, 400);
+    assert.equal((await admin(s, `/admin/api/requests?from=${ts[2]}&to=${ts[1]}`)).status, 400, 'from 晚于 to');
+
+    // 鉴权前置：未登录仍是 401
+    assert.equal((await admin(s, `/admin/api/requests?from=${ts[1]}`, { auth: false })).status, 401);
+  } finally { await s.close(); }
+});
+
+test('遥测：请求环记录元数据（模型/耗时/tokens/outcome）、筛选、单条详情（含请求体/响应体/密钥明文）', async () => {
+  const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN } });
+  try {
+    const reqBody = { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false };
+    const r = await s.proxy.post('/v1/chat/completions', reqBody, { Authorization: 'Bearer user_abcdef123' });
     assert.equal(r.status, 200);
     // 等 finish 事件落遥测
     await new Promise((res) => setTimeout(res, 80));
@@ -133,18 +210,202 @@ test('遥测：请求环记录元数据（模型/耗时/tokens/outcome）、筛�
     assert.equal(it.outputTokens, 3);
     assert.ok(it.latencyMs >= 0);
     assert.ok(it.keyId && it.keyId.length === 8, 'keyId 是密钥的不可逆短哈希');
-    assert.ok(!JSON.stringify(it).includes('user_abcdef123'), '遥测里绝不出现密钥明文');
+    assert.ok(!JSON.stringify(it).includes('user_abcdef123'), '列表摘要里不出现密钥明文');
+    assert.ok(!it.requestBody && !it.responseBody && !it.apiKey, '列表摘要不含请求体/响应体/密钥明文');
     const detail = await admin(s, '/admin/api/requests/' + it.id);
     assert.equal(detail.status, 200);
+    assert.equal(detail.body.id, it.id);
+    assert.equal(detail.body.apiKey, 'user_abcdef123', '详情保存密钥明文');
+    assert.equal(detail.body.upstreamKey, undefined, '请求头密钥即上游密钥时不再重复记录');
+    assert.equal(detail.body.requestBody, JSON.stringify(reqBody), '详情保存原始请求体');
+    assert.equal(detail.body.bytesIn, Buffer.byteLength(JSON.stringify(reqBody)));
+    assert.ok(detail.body.responseBody && detail.body.responseBody.includes('"model":"deepseek/deepseek-v4-flash"'), '详情保存响应体');
+    assert.ok(detail.body.responseBody.includes('"content":"hello"'));
+    assert.equal(detail.body.requestBodyTruncated, undefined);
+    assert.equal(detail.body.responseBodyTruncated, undefined);
     assert.equal((await admin(s, '/admin/api/requests?protocol=messages')).body.items.length, 0);
     assert.equal((await admin(s, '/admin/api/requests?outcome=error')).body.items.length, 0);
-    assert.equal((await admin(s, '/admin/api/requests?q=deepseek')).body.items.length, 1);
+    assert.equal((await admin(s, '/admin/api/requests?q=deepseek')).body.items.length, 0 + 1);
     assert.equal((await admin(s, '/admin/api/requests/nope')).status, 404);
     const ov = await admin(s, '/admin/api/overview');
     assert.ok(ov.body.retry && typeof ov.body.retry.rewinds === 'number');
     assert.equal(typeof ov.body.rps, 'number');
     assert.ok(Array.isArray(ov.body.spark.chat) && ov.body.spark.chat.length === 60);
+    // 总览 token 用量：今日累计 + 近 1 分钟 + 每秒 spark
+    assert.deepEqual(ov.body.tokens.today, { inputTokens: 9, outputTokens: 3, cachedTokens: 0, totalTokens: 12, requests: 1 });
+    assert.equal(typeof ov.body.tokens.dayStart, 'number');
+    assert.equal(ov.body.tokens1m, 12);
+    assert.equal(ov.body.tokensIn1m, 9);
+    assert.equal(ov.body.tokensOut1m, 3);
+    assert.ok(Array.isArray(ov.body.sparkTokens) && ov.body.sparkTokens.length === 60);
+    assert.equal(ov.body.sparkTokens.reduce((s, x) => s + x, 0), 12, 'sparkTokens 汇总 = 近 1 分钟 tokens');
   } finally { await s.close(); }
+});
+
+test('总览 token 用量：今日累计 / 近 1 分钟 / 分段 / 缓存命中与 Anthropic 总输入口径', async () => {
+  const { startMockUpstream, startProxy } = await import('./helpers.mjs');
+  const cachedLines = [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+  ];
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-tok-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({}));
+  const cachedMock = await startMockUpstream({ ndjson: cachedLines });
+  const cachedProxy = await startProxy({ upstreamPort: cachedMock.port, cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN } });
+  try {
+    // /v1/messages（Anthropic 形状，流式）：SSE 响应体里 input_tokens 只含非缓存部分，但遥测记录总输入
+    const mr = await fetch(cachedProxy.base + '/v1/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': 'user_abcdef123' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(mr.status, 200);
+    await mr.text();
+    // /v1/chat/completions（OpenAI 形状，非流式）
+    const cr = await fetch(cachedProxy.base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user_abcdef123' },
+      body: JSON.stringify({ model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+    });
+    assert.equal(cr.status, 200);
+    await cr.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const ov = await (await fetch(cachedProxy.base + '/admin/api/overview', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
+    // messages 1000 入 / 10 出（cached 800）；chat 1000 入 / 10 出（cached 800）
+    assert.deepEqual(ov.tokens.today, { inputTokens: 2000, outputTokens: 20, cachedTokens: 1600, totalTokens: 2020, requests: 2 });
+    assert.equal(ov.tokens1m, 2020);
+    const rec = (await (await fetch(cachedProxy.base + '/admin/api/requests?protocol=messages', { headers: { Authorization: 'Bearer ' + TOKEN } })).json()).items[0];
+    assert.equal(rec.inputTokens, 1000, '遥测记录 Anthropic 总输入（含缓存）');
+    assert.equal(rec.outputTokens, 10);
+    assert.equal(rec.cachedTokens, 800);
+    // 探活调用（/v1/models）不产生 token 计数
+    const before = ov.tokens.today.totalTokens;
+    await fetch(cachedProxy.base + '/v1/models');
+    await new Promise((res) => setTimeout(res, 50));
+    const ov2 = await (await fetch(cachedProxy.base + '/admin/api/overview', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
+    assert.equal(ov2.tokens.today.totalTokens, before, '/v1/models 无 token 用量不计入');
+  } finally {
+    await cachedProxy.kill(); await cachedMock.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('总览 token 用量：绑定账号后从缓存返回官方今日 / 账期用量（不阻塞）', async () => {
+  const { startAccountUpstream, GOOD_KEY } = await import('./account-mock.mjs');
+  const { startProxy } = await import('./helpers.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-tok-acc-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiKey: GOOD_KEY }));
+  const mock = await startAccountUpstream();
+  const proxy = await startProxy({ upstreamPort: mock.port, cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN } });
+  try {
+    // 首次 overview：触发后台预热，本次可能还没有官方用量
+    const first = await (await fetch(proxy.base + '/admin/api/overview', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
+    assert.ok(first.tokens && first.tokens.today, '总览始终带遥测 token 汇总');
+    // 等后台预热完成后，overview 带上官方 today / period usage
+    let ov = first;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      ov = await (await fetch(proxy.base + '/admin/api/overview', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
+      if (ov.account?.usage) break;
+    }
+    assert.ok(ov.account.usage, 'overview.account.usage 来自缓存');
+    assert.equal(ov.account.usage.totalTokens, 1800);
+    assert.equal(ov.account.usage.totalTokensIn, 1200);
+    assert.equal(ov.account.usage.totalTokensOut, 600);
+    assert.equal(ov.account.usage.totalCount, 12);
+    assert.equal(ov.account.todayUsage?.totalTokens, 150);
+    assert.equal(ov.account.todayUsage?.totalCount, 2);
+    assert.ok(!JSON.stringify(ov).includes(GOOD_KEY), 'overview 不回显完整密钥');
+  } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('遥测：流式响应体完整记录；鉴权失败也记录请求体、密钥与错误响应；正文超 64 KB 截断', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-tel-det-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiKey: 'user_configkey123456' }));
+  const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN }, cwd: dir });
+  try {
+    // 流式请求：响应体由 SSE 分片拼成
+    const streamReq = { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'stream hi' }], stream: true };
+    const sr = await s.proxy.post('/v1/chat/completions', streamReq, { Authorization: 'Bearer user_streamkey999' });
+    assert.equal(sr.status, 200);
+    await sr.text();
+    // 鉴权失败（未知密钥 / 错误格式密钥）
+    const bad1 = await fetch(s.proxy.base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sk-ccp-unknownunknownunknown1' },
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'denied' }] }),
+    });
+    assert.equal(bad1.status, 401);
+    const bad2 = await fetch(s.proxy.base + '/v1/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': 'sk-not-user' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 8, messages: [{ role: 'user', content: 'denied-anthropic' }] }),
+    });
+    assert.equal(bad2.status, 401);
+    await new Promise((res) => setTimeout(res, 80));
+    const list = (await admin(s, '/admin/api/requests')).body.items;
+    assert.equal(list.length, 3);
+
+    const streamItem = list.find((x) => x.model === 'deepseek/deepseek-v4-flash');
+    assert.ok(streamItem, '流式请求已记录');
+    const streamDetail = (await admin(s, '/admin/api/requests/' + streamItem.id)).body;
+    assert.equal(streamDetail.apiKey, 'user_streamkey999');
+    assert.equal(streamDetail.requestBody, JSON.stringify(streamReq));
+    assert.ok(streamDetail.responseBody.includes('data: ') && streamDetail.responseBody.includes('"content":"hello"'), '流式响应体记录 SSE 全文');
+    assert.ok(streamDetail.responseBody.includes('data: [DONE]'));
+
+    const denied1 = list.find((x) => x.outcome === 'error' && x.errorType === 'invalid_api_key' && x.protocol === 'chat');
+    assert.ok(denied1, '未知访问密钥的失败请求已记录');
+    assert.equal(denied1.status, 401);
+    const denied1Detail = (await admin(s, '/admin/api/requests/' + denied1.id)).body;
+    assert.equal(denied1Detail.model, 'm', '鉴权失败也解析请求体里的模型');
+    assert.equal(denied1Detail.apiKey, 'sk-ccp-unknownunknownunknown1', '鉴权失败也记录携带的密钥明文');
+    assert.ok(denied1Detail.requestBody.includes('denied'), '鉴权失败也记录请求体');
+    assert.ok(denied1Detail.responseBody.includes('invalid_api_key'), '鉴权失败也记录错误响应体');
+
+    const denied2 = list.find((x) => x.outcome === 'error' && x.errorType === 'invalid_api_key' && x.protocol === 'messages');
+    assert.ok(denied2, 'Anthropic 形状的鉴权失败已记录');
+    const denied2Detail = (await admin(s, '/admin/api/requests/' + denied2.id)).body;
+    assert.equal(denied2Detail.apiKey, 'sk-not-user');
+    assert.ok(denied2Detail.responseBody.includes('authentication_error'));
+
+    // 大请求体：超过 64 KB 截断并标记；请求本身仍正常处理
+    const big = 'x'.repeat(70 * 1024);
+    const bigReq = { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: big }], stream: false };
+    const br = await s.proxy.post('/v1/chat/completions', bigReq, { Authorization: 'Bearer user_bigkey1234567' });
+    assert.equal(br.status, 200);
+    await br.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const bigItem = (await admin(s, '/admin/api/requests?limit=1')).body.items[0];
+    const bigDetail = (await admin(s, '/admin/api/requests/' + bigItem.id)).body;
+    assert.equal(bigDetail.requestBody.length, 64 * 1024, '请求体截断到 64 KB');
+    assert.equal(bigDetail.requestBodyTruncated, true);
+    assert.equal(bigDetail.bytesIn, Buffer.byteLength(JSON.stringify(bigReq)), 'bytesIn 仍记录完整大小');
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('遥测：访问密钥（sk-ccp）请求同时记录访问密钥明文与上游账号密钥', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccp-tel-ak-'));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiKey: 'user_configkey123456' }));
+  const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN }, cwd: dir });
+  try {
+    const cr = await fetch(s.proxy.base + '/admin/api/access-keys', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN, Origin: s.proxy.base },
+      body: JSON.stringify({ name: 'telemetry-ak' }),
+    });
+    assert.equal(cr.status, 200);
+    const { key } = await cr.json();
+    const r = await s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'via access key' }], stream: false }, { Authorization: 'Bearer ' + key });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const it = (await admin(s, '/admin/api/requests?limit=1')).body.items[0];
+    assert.ok(it.keyId && it.keyId.length > 0, 'keyId 使用访问密钥 ID');
+    assert.ok(!it.apiKey && !it.upstreamKey, '列表摘要不含密钥明文');
+    const detail = (await admin(s, '/admin/api/requests/' + it.id)).body;
+    assert.equal(detail.apiKey, key, '记录访问密钥明文');
+    assert.equal(detail.upstreamKey, 'user_configkey123456', '记录上游实际使用的账号密钥');
+    assert.ok(detail.requestBody.includes('via access key'));
+    assert.ok(detail.responseBody.includes('"content":"hello"'));
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('日志环：级别过滤、查询、下载；logLevel 真的生效', async () => {
@@ -199,6 +460,7 @@ test('SSE /admin/api/events：先收到 metrics 帧，再收到新的请求/日�
     assert.ok(sawMetrics, '应收到 metrics 帧');
     assert.ok(sawRequest, '应收到 request 帧');
     assert.ok(sawLog, '应收到 log 帧');
+    assert.ok(!buf.includes('user_abcdef123'), 'SSE request 帧是摘要，不含密钥明文');
   } finally { await s.close(); }
 });
 

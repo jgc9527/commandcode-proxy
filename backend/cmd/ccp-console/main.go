@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"ccp-console/internal/admin"
@@ -20,6 +22,7 @@ import (
 	"ccp-console/internal/logging"
 	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
+	"ccp-console/internal/telemetry"
 	"ccp-console/internal/update"
 	"ccp-console/internal/upstream"
 )
@@ -42,6 +45,7 @@ func main() {
 	root := resolveRoot()
 	createdAdminToken := config.Init(root)
 	proxykeys.Init(root)
+	telemetry.Init(root)
 	update.Init()
 	cfg := config.Get()
 
@@ -67,10 +71,24 @@ func main() {
 
 	// 自更新重启时关闭当前监听，让新进程接管端口。
 	update.SetRestartHook(func() {
+		telemetry.Flush()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	})
+
+	// 信号退出（Ctrl+C / SIGTERM）：先停止接收新连接，再刷盘遥测持久化文件。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		logging.Log("info", "Shutdown signal received", nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+		telemetry.Flush()
+		os.Exit(0)
+	}()
 
 	ui := admin.UIAvailable()
 	banner := map[string]any{

@@ -9,6 +9,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"ccp-console/internal/config"
@@ -22,8 +23,20 @@ func GuardAccess(w http.ResponseWriter, r *http.Request, protocol string) (*http
 	cfg := config.Get()
 	res := proxykeys.Authorize(r, cfg.APIKey, cfg.RequireAccessKey)
 	if res.Error != nil {
-		recordAccessDenied(protocol, res.Error)
-		writeAccessError(w, protocol, res.Error)
+		// 鉴权失败的请求不进 WrapHandler：在这里把请求体（有界）、密钥明文与错误响应补进遥测。
+		var raw []byte
+		bodyLimit := telemetry.BodyCaptureLimit()
+		if r.Body != nil {
+			raw, _ = io.ReadAll(io.LimitReader(r.Body, int64(bodyLimit)+1))
+		}
+		trunc := false
+		if len(raw) > bodyLimit {
+			raw = raw[:bodyLimit]
+			trunc = true
+		}
+		body := accessErrorBody(protocol, res.Error)
+		recordAccessDenied(protocol, res.Error, proxykeys.TokenFromRequest(r), raw, trunc, body)
+		writeAccessError(w, res.Error, body)
 		return r, false
 	}
 	r = httpx.WithCCKey(r, res.CCKey)
@@ -33,23 +46,35 @@ func GuardAccess(w http.ResponseWriter, r *http.Request, protocol string) (*http
 	return r, true
 }
 
-func recordAccessDenied(protocol string, e *proxykeys.AuthError) {
+func recordAccessDenied(protocol string, e *proxykeys.AuthError, apiKey string, reqBody []byte, reqTrunc bool, respBody []byte) {
 	outcome := "error"
 	if e.Status == 429 {
 		outcome = "rate_limited"
 	}
+	// 鉴权失败的请求同样记下模型 / 流式标记（请求体完整时才能解析）。
+	model := ""
+	stream := false
+	if !reqTrunc {
+		var parsed map[string]any
+		if json.Unmarshal(reqBody, &parsed) == nil {
+			if m, ok := parsed["model"].(string); ok {
+				model = m
+			}
+			if s, ok := parsed["stream"].(bool); ok {
+				stream = s
+			}
+		}
+	}
 	telemetry.RecordRequest(telemetry.Incoming{
-		Protocol: protocol, Status: e.Status, Outcome: outcome, ErrorType: e.Code, LatencyMs: 0,
+		Protocol: protocol, Model: model, Stream: stream, Status: e.Status, Outcome: outcome, ErrorType: e.Code, LatencyMs: 0,
+		APIKey: apiKey, BytesIn: len(reqBody), BytesOut: len(respBody),
+		RequestBody: string(reqBody), RequestBodyTruncated: reqTrunc,
+		ResponseBody: string(respBody), ResponseBodyTruncated: len(respBody) > telemetry.BodyCaptureLimit(),
 	})
 }
 
-// writeAccessError 按协议输出错误体（Anthropic /v1/messages 用 Anthropic 形状，其余用 OpenAI 形状）。
-func writeAccessError(w http.ResponseWriter, protocol string, e *proxykeys.AuthError) {
-	if e.RetryAfter > 0 {
-		w.Header().Set("Retry-After", itoa(e.RetryAfter))
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(e.Status)
+// accessErrorBody 按协议构造鉴权失败的错误响应体（Anthropic /v1/messages 用 Anthropic 形状，其余用 OpenAI 形状）。
+func accessErrorBody(protocol string, e *proxykeys.AuthError) []byte {
 	var body map[string]any
 	if protocol == "messages" {
 		errType := e.Type
@@ -74,7 +99,17 @@ func writeAccessError(w http.ResponseWriter, protocol string, e *proxykeys.AuthE
 		body["retry_after"] = e.RetryAfter
 	}
 	b, _ := json.Marshal(body)
-	_, _ = w.Write(b)
+	return b
+}
+
+// writeAccessError 写出鉴权失败的 JSON 错误响应。
+func writeAccessError(w http.ResponseWriter, e *proxykeys.AuthError, body []byte) {
+	if e.RetryAfter > 0 {
+		w.Header().Set("Retry-After", itoa(e.RetryAfter))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.Status)
+	_, _ = w.Write(body)
 }
 
 // DenyModel 写「模型不在访问密钥白名单内」的协议错误。

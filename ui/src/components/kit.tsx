@@ -50,6 +50,14 @@ export const fmtDateTime = (ts?: number | null) => {
   const p = (x: number) => String(x).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
+/** 列表用的紧凑日期时间：当年 `MM-DD HH:mm:ss`，跨年 `YYYY-MM-DD HH:mm:ss`（按本地时区） */
+export const fmtDateTimeShort = (ts?: number | null) => {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  const p = (x: number) => String(x).padStart(2, '0');
+  const rest = `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return d.getFullYear() === new Date().getFullYear() ? rest : `${d.getFullYear()}-${rest}`;
+};
 export const fmtAgo = (ts?: number | null) => {
   if (!ts) return '—';
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -61,6 +69,17 @@ export const fmtAgo = (ts?: number | null) => {
 export const fmtUptime = (ms: number) => {
   const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
   return `${h}h ${m}m`;
+};
+
+/** 紧凑数字：1234 → 1.2K，1_240_000 → 1.24M（用于 token 用量展示） */
+export const fmtCompact = (n?: number | null): string => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  const abs = Math.abs(v);
+  if (abs < 1000) return String(Math.round(v));
+  if (abs >= 1e9) return (v / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
+  if (abs >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  return (v / 1e3).toFixed(1).replace(/\.?0+$/, '') + 'K';
 };
 
 /** 卡片内标题栏（ADP 风格：16px 600 + 右侧 mono 说明） */

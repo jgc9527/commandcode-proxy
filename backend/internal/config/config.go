@@ -22,7 +22,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.3.0"
+const AppVersion = "2.4.0"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -69,6 +69,9 @@ type Config struct {
 	CliVersion             string            `json:"cliVersion"`
 	CliVersionRefreshMs    int               `json:"cliVersionRefreshMs"`
 	CliVersionUrl          string            `json:"cliVersionUrl"`
+	RequestLogMaxCount     int               `json:"requestLogMaxCount"`
+	RequestLogMaxMb        int               `json:"requestLogMaxMb"`
+	RequestLogBodyMaxKb    int               `json:"requestLogBodyMaxKb"`
 	AdminToken             string            `json:"adminToken"`
 
 	// 派生值（不来自文件）
@@ -96,7 +99,7 @@ var defaultKeys = []string{
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
 	"maxToolImageMb", "keepaliveTimeoutMs", "cliVersion", "cliVersionRefreshMs",
-	"cliVersionUrl", "adminToken",
+	"cliVersionUrl", "requestLogMaxCount", "requestLogMaxMb", "requestLogBodyMaxKb", "adminToken",
 }
 
 // envSpec：key → 环境变量名 + 解析器。
@@ -151,6 +154,9 @@ var envMap = map[string]envSpec{
 	"cliVersion":             {"CC_VERSION", func(v string) (any, bool) { return v, true }},
 	"cliVersionRefreshMs":    {"CC_VERSION_REFRESH_MS", parseEnvInt},
 	"cliVersionUrl":          {"CC_VERSION_URL", func(v string) (any, bool) { return v, true }},
+	"requestLogMaxCount":     {"CC_REQUEST_LOG_MAX_COUNT", parseEnvInt},
+	"requestLogMaxMb":        {"CC_REQUEST_LOG_MAX_MB", parseEnvInt},
+	"requestLogBodyMaxKb":    {"CC_REQUEST_LOG_BODY_MAX_KB", parseEnvInt},
 	"adminToken":             {"CC_ADMIN_TOKEN", func(v string) (any, bool) { return v, true }},
 }
 
@@ -218,6 +224,9 @@ func defaultConfig() *Config {
 		MaxToolImageMb:         6,
 		KeepaliveTimeoutMs:     65000,
 		CliVersionRefreshMs:    24 * 60 * 60 * 1000,
+		RequestLogMaxCount:     2000,
+		RequestLogMaxMb:        64,
+		RequestLogBodyMaxKb:    64,
 	}
 }
 
@@ -457,6 +466,21 @@ func setField(cfg *Config, key string, v any) bool {
 	case "cliVersionUrl":
 		cfg.CliVersionUrl = toStr(v)
 		return true
+	case "requestLogMaxCount":
+		if n, ok := toInt(v); ok {
+			cfg.RequestLogMaxCount = n
+			return true
+		}
+	case "requestLogMaxMb":
+		if n, ok := toInt(v); ok {
+			cfg.RequestLogMaxMb = n
+			return true
+		}
+	case "requestLogBodyMaxKb":
+		if n, ok := toInt(v); ok {
+			cfg.RequestLogBodyMaxKb = n
+			return true
+		}
 	case "adminToken":
 		cfg.AdminToken = toStr(v)
 		return true
@@ -538,6 +562,12 @@ func fieldValue(cfg *Config, key string) any {
 		return cfg.CliVersionRefreshMs
 	case "cliVersionUrl":
 		return cfg.CliVersionUrl
+	case "requestLogMaxCount":
+		return cfg.RequestLogMaxCount
+	case "requestLogMaxMb":
+		return cfg.RequestLogMaxMb
+	case "requestLogBodyMaxKb":
+		return cfg.RequestLogBodyMaxKb
 	case "adminToken":
 		return cfg.AdminToken
 	}
@@ -781,6 +811,9 @@ var fieldRules = map[string]fieldRule{
 	"cliVersion":             {kind: "string"},
 	"cliVersionRefreshMs":    {kind: "int", min: 0, hasMin: true},
 	"cliVersionUrl":          {kind: "string"},
+	"requestLogMaxCount":     {kind: "int", min: 0, max: 100000000, hasMin: true, hasMax: true},
+	"requestLogMaxMb":        {kind: "int", min: 0, max: 1048576, hasMin: true, hasMax: true},
+	"requestLogBodyMaxKb":    {kind: "int", min: 1, max: 1024, hasMin: true, hasMax: true},
 	"adminToken":             {kind: "adminToken"},
 }
 

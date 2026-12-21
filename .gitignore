@@ -7,6 +7,8 @@ backend/bin/
 backend/cmd/ccp-console/ui-dist/
 *.log
 *.bak
+requests.db*
+requests.jsonl*
 .e2e/
 .e2e-go/
 .DS_Store

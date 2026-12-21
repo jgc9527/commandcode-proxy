@@ -199,6 +199,10 @@ func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.Ca
 		if ctx.SearchCount > 0 {
 			usage["server_tool_use"] = map[string]any{"web_search_requests": ctx.SearchCount}
 		}
+		ctx.InputTokens = carry.Input + carry.Cached + carry.CacheWrite
+		ctx.OutputTokens = carry.Output
+		ctx.CachedInputTokens = carry.Cached
+		ctx.CacheWriteTokens = carry.CacheWrite
 		emit(sseStr("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": usage}))
 		emit(sseStr("message_stop", map[string]any{"type": "message_stop"}))
 		logging.Log("warn", "Web search loop finalized locally", map[string]any{"why": why, "id": messageID})
@@ -759,7 +763,8 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 	if searchCount > 0 {
 		usage["server_tool_use"] = map[string]any{"web_search_requests": searchCount}
 	}
-	c.State.Usage = UsageInfo{InputTokens: agg.input, OutputTokens: agg.output, CachedTokens: agg.cached}
+	// 遥测口径：InputTokens 记录总输入（含缓存读取与缓存写入）；响应体 usage.input_tokens 仍只含非缓存部分。
+	c.State.Usage = UsageInfo{InputTokens: agg.input + agg.cached + agg.cacheWrite, OutputTokens: agg.output, CachedTokens: agg.cached}
 	c.SendJSON(200, map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model,
 		"content": content, "stop_reason": translate.MapAnthropicStopReason(finishReason), "stop_sequence": nil, "usage": usage,

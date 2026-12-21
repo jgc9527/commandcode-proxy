@@ -289,8 +289,25 @@ func AccountSummary() map[string]any {
 				"fiveHour": f.Credits.FiveHour, "weekly": f.Credits.Weekly,
 			}
 		}
+		if f.Usage != nil {
+			out["usage"] = usageSummaryMap(f.Usage)
+		}
+		if f.TodayUsage != nil {
+			out["todayUsage"] = usageSummaryMap(f.TodayUsage)
+		}
 	}
 	return out
+}
+
+// usageSummaryMap 把官方 /v1/usage/summary 的用量压缩成结构化的 usage + 总 token 数（供总览页展示）。
+func usageSummaryMap(u *account.Usage) map[string]any {
+	return map[string]any{
+		"totalCount": u.TotalCount, "totalCost": u.TotalCost, "successRate": u.SuccessRate,
+		"completedCount": u.CompletedCount, "failedCount": u.FailedCount,
+		"totalTokensIn": u.TotalTokensIn, "totalTokensOut": u.TotalTokensOut,
+		"totalTokens":  u.TotalTokensIn + u.TotalTokensOut,
+		"totalCredits": u.TotalCredits, "periodBasis": u.PeriodBasis, "periodStart": u.PeriodStart,
+	}
 }
 
 func accountRateLimited(ip string) bool {

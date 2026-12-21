@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,12 @@ func hostOf(raw string) string {
 func OverviewPayload() map[string]any {
 	cfg := config.Get()
 	ws := telemetry.Window()
+	tokToday := telemetry.TodayTokens()
+	// 绑定 Command Code 账号后，后台低频预热官方用量（缺失或超过 60s 才刷新，不阻塞本次响应），
+	// 让总览页能展示「今日 / 本账期」官方 token 用量。
+	if cfg.APIKey != "" {
+		account.WarmAfter(cfg.APIKey, 60_000)
+	}
 	cat := handlers.GetModelCatalog()
 	vs := upstream.VersionState()
 	proxyErr := upstream.ValidateUpstreamProxy()
@@ -99,7 +106,13 @@ func OverviewPayload() map[string]any {
 		"uptimeMs": now - config.StartedAt(), "rssMB": rssMB(),
 		"inflight": state.GetInflight(), "maxInflight": cfg.MaxInflight,
 		"rps": ws.RPS, "rpm": ws.RPM, "req1m": ws.Req1m, "errorRate1m": ws.ErrorRate1m, "p50Ms": ws.P50Ms,
+		"tokens1m": ws.Tokens1m, "tokensIn1m": ws.TokensIn1m, "tokensOut1m": ws.TokensOut1m, "cachedTokens1m": ws.Cached1m,
+		"tokens": map[string]any{
+			"today":    map[string]any{"inputTokens": tokToday.InputTokens, "outputTokens": tokToday.OutputTokens, "cachedTokens": tokToday.CachedTokens, "totalTokens": tokToday.TotalTokens, "requests": tokToday.Requests},
+			"dayStart": dayStartMs(),
+		},
 		"spark":               ws.Spark,
+		"sparkTokens":         ws.SparkTokens,
 		"retry":               map[string]any{"rewinds": state.RetryRewinds(), "recovered": state.RetryRecovered()},
 		"consecutiveTimeouts": state.GetConsecutiveTimeouts(),
 		"upstream": map[string]any{
@@ -224,14 +237,32 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if limit > 500 {
 			limit = 500
 		}
-		httpx.SendJSON(w, 200, map[string]any{"items": telemetry.Query(telemetry.QueryOpts{
+		from, err := parseTimeParam(q.Get("from"), false)
+		if err != nil {
+			httpx.SendJSON(w, 400, map[string]any{"error": "无效的 from 参数：" + err.Error()})
+			return
+		}
+		to, err := parseTimeParam(q.Get("to"), true)
+		if err != nil {
+			httpx.SendJSON(w, 400, map[string]any{"error": "无效的 to 参数：" + err.Error()})
+			return
+		}
+		if from > 0 && to > 0 && from > to {
+			httpx.SendJSON(w, 400, map[string]any{"error": "from 不能晚于 to"})
+			return
+		}
+		items, total := telemetry.Query(telemetry.QueryOpts{
 			Protocol: q.Get("protocol"), Outcome: q.Get("outcome"), Model: q.Get("model"), Q: q.Get("q"), Before: q.Get("before"), Limit: limit,
-		})})
+			From: from, To: to,
+		})
+		httpx.SendJSON(w, 200, map[string]any{"items": items, "total": total})
+	case path == "/admin/api/requests/stats" && method == "GET":
+		httpx.SendJSON(w, 200, telemetry.Stats())
 	case reqIDRe.MatchString(path) && method == "GET":
 		m := reqIDRe.FindStringSubmatch(path)
 		rec, ok := telemetry.Get(m[1])
 		if !ok {
-			httpx.SendJSON(w, 404, map[string]any{"error": "请求记录不存在（可能已被环形缓冲淘汰）"})
+			httpx.SendJSON(w, 404, map[string]any{"error": "请求记录不存在（可能已被新记录或容量限制淘汰）"})
 			return
 		}
 		httpx.SendJSON(w, 200, rec)
@@ -308,6 +339,14 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			keystore.Clear()
 		}
 		if result.OK {
+			for k := range result.Applied {
+				if strings.HasPrefix(k, "requestLog") {
+					telemetry.ApplyLimits()
+					break
+				}
+			}
+		}
+		if result.OK {
 			fields := []string{}
 			for k := range result.Applied {
 				if k != "adminToken" {
@@ -362,6 +401,32 @@ func parseInt64(s string) (int64, error) {
 	var n int64
 	_, err := fmt.Sscanf(s, "%d", &n)
 	return n, err
+}
+
+// parseTimeParam 解析请求时间范围参数：Unix 毫秒时间戳（数字）或 ISO-8601 时间字符串
+// （RFC3339，如 2026-12-21T10:00:00+08:00 / 2026-12-21T02:00:00Z；或纯日期 2026-12-21）。
+// 空串返回 0（该侧不限）。纯日期作为结束时间（end=true）时取当天 23:59:59.999（本地时区），否则取 00:00:00.000。
+func parseTimeParam(v string, end bool) (int64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("不能为负数")
+		}
+		return n, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t.UnixMilli(), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", v, time.Local); err == nil {
+		if end {
+			t = t.Add(24*time.Hour - time.Millisecond)
+		}
+		return t.UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("需要毫秒时间戳或 ISO-8601 时间")
 }
 
 var sseMu sync.Mutex
@@ -506,6 +571,12 @@ func buildModelsPayload(q url.Values) map[string]any {
 		"models": out,
 		"counts": map[string]any{"total": len(annotated), "available": available, "unknown": unknown},
 	}
+}
+
+// dayStartMs 返回本地零点的毫秒时间戳（与 telemetry.TodayTokens 的统计起点一致）。
+func dayStartMs() int64 {
+	now := time.Now().Local()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).UnixMilli()
 }
 
 // accessKeysOverview 返回访问密钥计数（供总览页展示）。

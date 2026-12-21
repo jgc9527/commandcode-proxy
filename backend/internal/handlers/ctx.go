@@ -24,11 +24,18 @@ type ResState struct {
 	Retries     int
 	ErrorType   string
 	status      int
+	bytesIn     int
 	bytesOut    int
 	firstByteAt int64
 	headersSent bool
 	startedAt   int64
 	mu          sync.Mutex
+
+	// 遥测正文捕获（各自最多 telemetry.BodyCaptureLimit() 字节，随 requestLogBodyMaxKb 配置变化）。
+	reqBody   []byte
+	reqTrunc  bool
+	respBody  []byte
+	respTrunc bool
 }
 
 // UsageInfo 是遥测 usage。
@@ -52,6 +59,36 @@ func NewCtx(w http.ResponseWriter, r *http.Request) *Ctx {
 	return &Ctx{W: w, R: r, State: st}
 }
 
+// captureRequest 记录原始请求体（截断到当前配置的正文捕获上限）。
+func (st *ResState) captureRequest(b []byte) {
+	st.bytesIn = len(b)
+	limit := telemetry.BodyCaptureLimit()
+	if len(b) > limit {
+		st.reqBody = b[:limit]
+		st.reqTrunc = true
+		return
+	}
+	st.reqBody = b
+}
+
+// captureResponse 追加响应字节到遥测缓冲（达到上限后丢弃后续内容并标记截断）。
+func (st *ResState) captureResponse(b []byte) {
+	if len(b) == 0 || st.respTrunc {
+		return
+	}
+	remain := telemetry.BodyCaptureLimit() - len(st.respBody)
+	if remain <= 0 {
+		st.respTrunc = true
+		return
+	}
+	if len(b) <= remain {
+		st.respBody = append(st.respBody, b...)
+		return
+	}
+	st.respBody = append(st.respBody, b[:remain]...)
+	st.respTrunc = true
+}
+
 // Write 写响应体并记录遥测（首字节时间、字节数、状态）。
 func (c *Ctx) Write(b []byte) {
 	st := c.State
@@ -59,6 +96,7 @@ func (c *Ctx) Write(b []byte) {
 		st.firstByteAt = time.Now().UnixMilli()
 	}
 	st.bytesOut += len(b)
+	st.captureResponse(b)
 	_, _ = c.W.Write(b)
 }
 
@@ -93,6 +131,7 @@ func (c *Ctx) SendJSON(status int, data any) {
 		c.W.WriteHeader(status)
 	}
 	c.State.bytesOut += len(body)
+	c.State.captureResponse(body)
 	_, _ = c.W.Write(body)
 }
 
@@ -172,27 +211,44 @@ func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 			v := float64(st.firstByteAt - st.startedAt)
 			ttft = &v
 		}
-		apiKey := httpx.GetAPIKeyOrConfig(r)
+		// 密钥明文：优先记录客户端携带的凭据；上游实际使用的账号密钥不同时（如 sk-ccp 访问密钥）另存一份。
+		effKey := httpx.GetAPIKeyOrConfig(r)
+		clientKey := proxykeys.TokenFromRequest(r)
 		keyID := ""
 		if id := AccessKeyID(r); id != "" {
 			keyID = id
-		} else if apiKey != "" {
-			keyID = util.KeyIDOf(apiKey)
+		} else if effKey != "" {
+			keyID = util.KeyIDOf(effKey)
+		}
+		shownKey := clientKey
+		if shownKey == "" {
+			shownKey = effKey
+		}
+		upstreamKey := ""
+		if effKey != "" && effKey != shownKey {
+			upstreamKey = effKey
 		}
 		proxykeys.AddTokens(r, st.Usage.InputTokens, st.Usage.OutputTokens)
 		telemetry.RecordRequest(telemetry.Incoming{
 			Protocol: protocol, Model: model, Stream: stream, Status: status, Outcome: outcome,
 			ErrorType: errorType, LatencyMs: float64(time.Now().UnixMilli() - st.startedAt), TTFTMs: ttft,
 			InputTokens: st.Usage.InputTokens, OutputTokens: st.Usage.OutputTokens, CachedTokens: st.Usage.CachedTokens,
-			Retries: st.Retries, KeyID: keyID, BytesOut: st.bytesOut,
+			Retries: st.Retries, KeyID: keyID, BytesIn: st.bytesIn, BytesOut: st.bytesOut,
+			APIKey: shownKey, UpstreamKey: upstreamKey,
+			RequestBody: string(st.reqBody), RequestBodyTruncated: st.reqTrunc,
+			ResponseBody: string(st.respBody), ResponseBodyTruncated: st.respTrunc,
 		})
 	}
 }
 
-// ReadJSONBody 读 JSON 体并记录 ParsedBody。
+// ReadJSONBody 读 JSON 体并记录 ParsedBody 与原始请求体（遥测用）。
 func (c *Ctx) ReadJSONBody() (map[string]any, *httpx.BodyError) {
-	v, berr := httpx.ReadBody(c.R)
+	v, raw, berr := httpx.ReadBodyRaw(c.R)
+	c.State.captureRequest(raw)
 	if berr != nil {
+		if berr.BodyBytes > 0 && c.State.bytesIn == 0 {
+			c.State.bytesIn = int(berr.BodyBytes)
+		}
 		return nil, berr
 	}
 	m, ok := v.(map[string]any)

@@ -176,8 +176,31 @@ func Warm(apiKey string) {
 	cacheMu.Lock()
 	e, ok := cache[apiKey]
 	fresh := ok && time.Now().UnixMilli()-e.at < FactsTTLMs
+	_, inFlight := flying[apiKey]
 	cacheMu.Unlock()
-	if fresh {
+	if fresh || inFlight {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = FactsFor(ctx, apiKey, false)
+	}()
+}
+
+// WarmAfter 与 Warm 类似，但只有缓存缺失或已超过 maxAgeMs 时才异步刷新。
+// 供总览页使用：账号用量每 60s 刷新一次即可，避免每次 metrics 帧都触发上游请求。
+func WarmAfter(apiKey string, maxAgeMs int64) {
+	if apiKey == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	cacheMu.Lock()
+	e, ok := cache[apiKey]
+	stale := !ok || now-e.at >= maxAgeMs
+	_, inFlight := flying[apiKey]
+	cacheMu.Unlock()
+	if !stale || inFlight {
 		return
 	}
 	go func() {

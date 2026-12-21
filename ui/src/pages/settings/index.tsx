@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Card, Input, InputNumber, Modal, Select, Switch, Tabs, Tag, message, theme } from 'antd';
-import { EyeInvisibleOutlined, EyeTwoTone, ThunderboltOutlined } from '@ant-design/icons';
-import { api, type ConfigSnapshot } from '@/services/admin';
+import { EyeInvisibleOutlined, EyeTwoTone, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { api, type ConfigSnapshot, type RequestLogStats } from '@/services/admin';
 import { UpdateCard } from '@/components/update/UpdateNotice';
+import { fmtDateTime, fmtNum } from '@/components/kit';
 
 type FieldDef = {
   key: string; label: string; desc: string; tab: string;
@@ -40,10 +41,13 @@ const F: FieldDef[] = [
   { key: 'modelPlanOverride', label: '手动指定套餐', desc: '留空按订阅自动识别；逐模型的「最低套餐 / 隐藏」覆盖在「模型」页的模型列表配置中编辑（modelPlanOverrides）。', tab: 'models', kind: 'enum', options: ['', 'go', 'goat', 'pro', 'provider', 'max'], labels: { '': '自动（按订阅识别）', go: 'Go', goat: 'GOAT', pro: 'Pro', provider: 'Provider', max: 'Max' } },
   { key: 'logLevel', label: '日志级别', desc: '低于该级别的日志不进入环形缓冲，也不写入 logFile。', tab: 'log', kind: 'enum', options: ['debug', 'info', 'warn', 'error'] },
   { key: 'logFile', label: '日志文件', desc: '同步追加写入，高负载下建议留空并收集 stdout。', tab: 'log', kind: 'string', wide: true },
+  { key: 'requestLogMaxCount', label: '最多保留条数', desc: '请求记录（SQLite requests.db）最多保留的条数，超出时淘汰最旧记录；0 = 不限条数。', tab: 'records', kind: 'int', unit: '条' },
+  { key: 'requestLogMaxMb', label: '数据库容量上限', desc: 'requests.db 的最大占用（MB），超出时按最旧记录开始淘汰直到不超过上限；0 = 不限容量。', tab: 'records', kind: 'int', unit: 'MB' },
+  { key: 'requestLogBodyMaxKb', label: '正文捕获上限', desc: '每条请求的请求体 / 响应体各自最多保存的字节数（1–1024 KB），超出部分截断并标记。', tab: 'records', kind: 'int', unit: 'KB' },
 ];
 const TABS = [
   { key: 'basic', label: '基础' }, { key: 'upstream', label: '上游' }, { key: 'behavior', label: '请求行为' },
-  { key: 'limits', label: '限额与超时' }, { key: 'access', label: '访问控制' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' },
+  { key: 'limits', label: '限额与超时' }, { key: 'access', label: '访问控制' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' }, { key: 'records', label: '请求记录' },
 ];
 
 export default function SettingsPage() {
@@ -52,11 +56,17 @@ export default function SettingsPage() {
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [tab, setTab] = useState('basic');
   const [saving, setSaving] = useState(false);
+  const [logStats, setLogStats] = useState<RequestLogStats | null>(null);
   const [msg, ctx] = message.useMessage();
+
+  const loadStats = useCallback(async () => {
+    try { setLogStats(await api.requestStats()); } catch { /* ignore */ }
+  }, []);
 
   const load = useCallback(async () => {
     try { const s = await api.config(); setSnap(s); setDraft({ ...s.values }); } catch (e: any) { msg.error(e.message); }
-  }, [msg]);
+    loadStats();
+  }, [msg, loadStats]);
   useEffect(() => { load(); }, [load]);
 
   const isLocked = (f: FieldDef) => f.hint === 'env' || snap?.sources[f.key] === 'env';
@@ -76,6 +86,7 @@ export default function SettingsPage() {
   }, [dirtyKeys]);
 
   const reset = () => { if (snap) setDraft({ ...snap.values }); };
+  useEffect(() => { if (tab === 'records') loadStats(); }, [tab, loadStats]);
   const save = async () => {
     if (!snap) return;
     const patch: Record<string, unknown> = {};
@@ -141,15 +152,15 @@ export default function SettingsPage() {
       <div key={f.key} style={{ display: 'grid', gridTemplateColumns: '260px minmax(0,1fr)', gap: 24, padding: '14px 0', borderBottom: '1px solid rgba(5,5,5,.06)' }}>
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 14 }}>
-            {f.label} <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'rgba(0,0,0,.45)' }}>{f.key}</span>
+            {f.label} <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'token.colorTextTertiary' }}>{f.key}</span>
             {locked && <Tag color="default" style={{ marginInlineEnd: 0 }}>环境变量</Tag>}
             {f.hint === 'restart' && <Tag color="orange" style={{ marginInlineEnd: 0 }}>需重启</Tag>}
           </div>
-          <div style={{ fontSize: 12, color: 'rgba(0,0,0,.45)', marginTop: 2, lineHeight: '18px' }}>{locked ? `${f.desc}（由环境变量 ${envNameOf(f.key)} 覆写，界面只读）` : f.desc}</div>
+          <div style={{ fontSize: 12, color: 'token.colorTextTertiary', marginTop: 2, lineHeight: '18px' }}>{locked ? `${f.desc}（由环境变量 ${envNameOf(f.key)} 覆写，界面只读）` : f.desc}</div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minHeight: 32 }}>
           <span style={{ borderColor: dirty ? '#1677ff' : undefined, borderRadius: 6 }}>{ctl}</span>
-          {f.unit && <span style={{ fontFamily: 'monospace', fontSize: 12, color: 'rgba(0,0,0,.45)' }}>{f.unit}</span>}
+          {f.unit && <span style={{ fontFamily: 'monospace', fontSize: 12, color: 'token.colorTextTertiary' }}>{f.unit}</span>}
           {dirty && <span style={{ color: '#1677ff', fontSize: 12 }}>未保存（原 {f.secret ? '••' : String(snap?.values[f.key] ?? '∅')}）</span>}
         </div>
       </div>
@@ -164,12 +175,38 @@ export default function SettingsPage() {
       <UpdateCard />
       <Alert type="info" showIcon title={<span>保存后立即写入 <span style={{ fontFamily: 'monospace' }}>config.json</span> 并热生效；带「需重启」标记的字段在下次启动时生效，带「环境变量」标记的字段由环境变量覆写、界面只读。修改指纹盐或伪造项目目录会使全部密钥重新派生设备指纹。</span>} />
       <Tabs activeKey={tab} onChange={setTab} items={TABS.map((t) => ({ key: t.key, label: <span>{t.label}{dirtyByTab.has(t.key) && <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#1677ff', marginLeft: 6, verticalAlign: 'middle' }} />}</span> }))} />
+      {tab === 'records' && (
+        <Card variant="borderless" styles={{ body: { padding: '16px 24px' } }} data-testid="request-log-stats">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
+            <div style={{ fontSize: 14, fontWeight: 500 }}>当前占用</div>
+            <Button size="small" icon={<ReloadOutlined />} onClick={loadStats}>刷新</Button>
+          </div>
+          {!logStats ? (
+            <div style={{ fontSize: 12, color: 'token.colorTextTertiary' }}>加载中…</div>
+          ) : (
+            <>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px 24px', fontSize: 13 }}>
+                <div><span style={{ color: 'token.colorTextTertiary' }}>记录条数：</span><b>{fmtNum(logStats.count)}</b>{logStats.maxCount > 0 ? <span style={{ color: 'token.colorTextTertiary' }}> / 上限 {fmtNum(logStats.maxCount)} 条</span> : <span style={{ color: 'token.colorTextTertiary' }}>（不限条数）</span>}</div>
+                <div><span style={{ color: 'token.colorTextTertiary' }}>数据库占用：</span><b>{fmtBytes(logStats.dbBytes + logStats.walBytes)}</b>{logStats.maxMb > 0 ? <span style={{ color: 'token.colorTextTertiary' }}> / 上限 {fmtNum(logStats.maxMb)} MB</span> : <span style={{ color: 'token.colorTextTertiary' }}>（不限容量）</span>}</div>
+                <div><span style={{ color: 'token.colorTextTertiary' }}>正文捕获上限：</span><b>{fmtNum(logStats.bodyMaxKb)} KB</b></div>
+                <div><span style={{ color: 'token.colorTextTertiary' }}>时间范围：</span>{logStats.oldestTs ? <span>{fmtDateTime(logStats.oldestTs)} ~ {fmtDateTime(logStats.newestTs)}</span> : '—'}</div>
+              </div>
+              <div style={{ marginTop: 10, fontSize: 12, color: 'token.colorTextTertiary', wordBreak: 'break-all' }}>
+                存储：SQLite · <span style={{ fontFamily: 'monospace' }}>{logStats.path || '—'}</span>
+                {!logStats.available && <Tag color="red" style={{ marginLeft: 8 }}>数据库不可用，当前仅内存记录</Tag>}
+                {logStats.maxMb > 0 && logStats.dbBytes > 0 && logStats.dbBytes > logStats.maxMb * 1024 * 1024 * 0.9 && <Tag color="orange" style={{ marginLeft: 8 }}>接近容量上限</Tag>}
+              </div>
+              <div style={{ marginTop: 6, fontSize: 12, color: 'token.colorTextTertiary' }}>保存限制后立即生效：条数 / 容量超出时从最旧的记录开始淘汰；正文捕获上限只影响之后的新请求。</div>
+            </>
+          )}
+        </Card>
+      )}
       <Card variant="borderless" styles={{ body: { padding: '6px 24px 2px' } }}>
         {F.filter((f) => f.tab === tab).map(renderField)}
       </Card>
       {dirtyKeys.length > 0 && (
         <div style={{ position: 'sticky', bottom: 0, background: token.colorBgContainer, borderTop: `1px solid ${token.colorSplit}`, padding: '12px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', margin: '0 -24px -24px', borderRadius: 8 }}>
-          <span style={{ fontSize: 13, color: 'rgba(0,0,0,.65)' }}><span style={{ color: '#1677ff' }}>●</span> <b style={{ color: '#1677ff', fontWeight: 500 }}>{dirtyKeys.length} 项未保存</b>：{dirtyKeys.map((k) => `${F.find((f) => f.key === k)?.label}`).join(' · ')}</span>
+          <span style={{ fontSize: 13, color: 'token.colorTextSecondary' }}><span style={{ color: '#1677ff' }}>●</span> <b style={{ color: '#1677ff', fontWeight: 500 }}>{dirtyKeys.length} 项未保存</b>：{dirtyKeys.map((k) => `${F.find((f) => f.key === k)?.label}`).join(' · ')}</span>
           <span style={{ display: 'flex', gap: 8 }}><Button onClick={reset}>放弃更改</Button><Button type="primary" loading={saving} onClick={save}>保存并生效</Button></span>
         </div>
       )}
@@ -177,7 +214,15 @@ export default function SettingsPage() {
   );
 }
 
+function fmtBytes(n?: number | null): string {
+  if (n === null || n === undefined) return '—';
+  if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
 function envNameOf(key: string): string {
-  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', adminToken: 'CC_ADMIN_TOKEN' };
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', requestLogMaxCount: 'CC_REQUEST_LOG_MAX_COUNT', requestLogMaxMb: 'CC_REQUEST_LOG_MAX_MB', requestLogBodyMaxKb: 'CC_REQUEST_LOG_BODY_MAX_KB', adminToken: 'CC_ADMIN_TOKEN' };
   return m[key] || key;
 }

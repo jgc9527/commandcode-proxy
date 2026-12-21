@@ -31,6 +31,13 @@ const drainLimit = 32 * 1024 * 1024
 
 // ReadBody 读取 JSON 请求体：超过 MAX_BODY_SIZE 返回 413 BodyError，并继续排空连接以保持 keep-alive 可复用。
 func ReadBody(r *http.Request) (any, *BodyError) {
+	v, _, berr := ReadBodyRaw(r)
+	return v, berr
+}
+
+// ReadBodyRaw 与 ReadBody 相同，但同时返回原始请求体字节（用于遥测记录）。
+// JSON 解析失败时仍返回已读取的原始字节；413 超限时不返回内容。
+func ReadBodyRaw(r *http.Request) (any, []byte, *BodyError) {
 	cfg := config.Get()
 	maxSize := cfg.MaxBodySize
 	declared := int64(-1)
@@ -59,11 +66,11 @@ func ReadBody(r *http.Request) (any, *BodyError) {
 	if declared > maxSize {
 		// 排空（有界）后返回 413
 		_, _ = io.CopyN(io.Discard, r.Body, drainLimit)
-		return nil, reject(declared, true)
+		return nil, nil, reject(declared, true)
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxSize+1))
 	if err != nil {
-		return nil, &BodyError{StatusCode: 400, Message: "Invalid JSON body"}
+		return nil, nil, &BodyError{StatusCode: 400, Message: "Invalid JSON body"}
 	}
 	if int64(len(body)) > maxSize {
 		_, _ = io.CopyN(io.Discard, r.Body, drainLimit)
@@ -71,13 +78,13 @@ func ReadBody(r *http.Request) (any, *BodyError) {
 		if declared > 0 {
 			bytes = declared
 		}
-		return nil, reject(bytes, declared > 0)
+		return nil, nil, reject(bytes, declared > 0)
 	}
 	var v any
 	if err := json.Unmarshal(body, &v); err != nil {
-		return nil, &BodyError{StatusCode: 400, Message: "Invalid JSON body"}
+		return nil, body, &BodyError{StatusCode: 400, Message: "Invalid JSON body"}
 	}
-	return v, nil
+	return v, body, nil
 }
 
 // WaitDrain 等待下游可写（Go 的 ResponseWriter 是同步写，这里保留语义：若客户端卡住，Write 会阻塞；无额外动作）。

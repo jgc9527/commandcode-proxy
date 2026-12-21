@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Card, Col, Row, Tooltip } from 'antd';
+import { Button, Card, Col, Row, Tooltip, theme } from 'antd';
 import { InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Link } from '@umijs/max';
-import { api, type Overview, type RequestRecord } from '@/services/admin';
+import { api, type AccountUsage, type Overview, type RequestRecord } from '@/services/admin';
 import { useAdminEvents } from '@/hooks/useAdminEvents';
 import { SignalRail } from '@/components/SignalRail';
-import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtAgo, fmtMs, fmtNum, fmtTime } from '@/components/kit';
+import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtAgo, fmtCompact, fmtMs, fmtNum, fmtTime } from '@/components/kit';
 
 const KPI: React.FC<{ title: string; hint?: React.ReactNode; total: React.ReactNode; children?: React.ReactNode; footerLabel: string; footerValue: React.ReactNode }> = ({ title, hint, total, children, footerLabel, footerValue }) => (
   <Card variant="borderless" styles={{ body: { padding: '20px 24px 8px' } }}>
@@ -35,6 +35,119 @@ function SparkArea({ data }: { data: number[] }) {
     </svg>
   );
 }
+
+const pctOf = (part: number, whole: number) => (whole > 0 ? (part / whole) * 100 : 0);
+const fmtShare = (p: number) => (p > 0 && p < 1 ? '<1' : `${Math.round(p)}`);
+
+/** Token 用量卡：今日 token（来自代理请求遥测）+ 近 1 分钟速率 + Command Code 官方账期用量 */
+const TokenUsageCard: React.FC<{ ov: Overview | null }> = ({ ov }) => {
+  const { token } = theme.useToken();
+  const today = ov?.tokens?.today;
+  const input = today?.inputTokens ?? 0;
+  const output = today?.outputTokens ?? 0;
+  const cached = today?.cachedTokens ?? 0;
+  const total = today?.totalTokens ?? 0;
+  const requests = today?.requests ?? 0;
+  const inOut = input + output;
+  const inputShare = pctOf(input, inOut);
+  const outputShare = pctOf(output, inOut);
+  const cacheRate = input > 0 ? Math.round(Math.min(1, cached / input) * 100) : 0;
+  const tokens1m = ov?.tokens1m ?? 0;
+  const tokensIn1m = ov?.tokensIn1m ?? 0;
+  const tokensOut1m = ov?.tokensOut1m ?? 0;
+  const spark = ov?.sparkTokens || [];
+  const peak = spark.length ? Math.max(...spark) : 0;
+  const dayStart = ov?.tokens?.dayStart;
+  const account = ov?.account;
+  const officialToday = account?.todayUsage;
+  const officialPeriod = account?.usage;
+  const officialTotal = (u?: AccountUsage) => (u ? (u.totalTokens ?? (u.totalTokensIn + u.totalTokensOut)) : 0);
+  const rows = [
+    { key: 'in', label: '输入 Tokens', value: input, pct: inputShare, hint: `占总用量 ${fmtShare(inputShare)}%`, color: '#1677ff' },
+    { key: 'out', label: '输出 Tokens', value: output, pct: outputShare, hint: `占总用量 ${fmtShare(outputShare)}%`, color: '#722ed1' },
+    { key: 'cache', label: '缓存读取', value: cached, pct: Math.min(100, cacheRate), hint: `输入命中 ${cacheRate}%`, color: '#13c2c2' },
+  ];
+  return (
+    <Card variant="borderless" styles={{ body: { padding: '20px 24px' } }} data-testid="token-usage">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 12, flexWrap: 'wrap' }}>
+        <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Token 用量</h2>
+        <span style={{ fontSize: 12, color: token.colorTextTertiary }}>
+          今日{dayStart ? ` · 自 ${fmtTime(dayStart)} 起` : ''} · 来自代理请求遥测（SQLite 持久化，重启后保留）
+        </span>
+      </div>
+      <Row gutter={[24, 20]}>
+        <Col xs={24} md={8}>
+          <div style={{ fontSize: 12, color: token.colorTextTertiary }}>今日合计</div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 2 }}>
+            <span style={{ fontSize: 30, lineHeight: '38px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{fmtCompact(total)}</span>
+            <span style={{ fontSize: 14, color: token.colorTextTertiary }}>tokens</span>
+          </div>
+          <div style={{ fontSize: 12, color: token.colorTextTertiary }} title={`${fmtNum(total)} tokens`}>{fmtNum(total)} · {fmtNum(requests)} 条请求</div>
+          <div style={{ display: 'flex', height: 6, borderRadius: 999, overflow: 'hidden', background: token.colorFillTertiary, marginTop: 12 }}>
+            <div style={{ width: `${inputShare}%`, background: '#1677ff', transition: 'width .4s ease' }} />
+            <div style={{ width: `${outputShare}%`, background: '#722ed1', transition: 'width .4s ease' }} />
+          </div>
+          <div style={{ display: 'flex', gap: 14, marginTop: 6, fontSize: 12, color: token.colorTextTertiary }}>
+            <span><i style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#1677ff', marginRight: 5 }} />输入 {fmtShare(inputShare)}%</span>
+            <span><i style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#722ed1', marginRight: 5 }} />输出 {fmtShare(outputShare)}%</span>
+          </div>
+        </Col>
+        <Col xs={24} md={8}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {rows.map((r) => (
+              <div key={r.key}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, fontSize: 13 }}>
+                  <span style={{ color: token.colorTextSecondary, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <i style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: r.color }} />{r.label}
+                  </span>
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    <b style={{ fontWeight: 500, fontVariantNumeric: 'tabular-nums' }} title={`${fmtNum(r.value)} tokens`}>{fmtCompact(r.value)}</b>
+                    <span style={{ fontSize: 12, color: token.colorTextTertiary, marginLeft: 6 }}>{r.hint}</span>
+                  </span>
+                </div>
+                <div style={{ height: 3, borderRadius: 2, background: token.colorFillTertiary, marginTop: 6, overflow: 'hidden' }}>
+                  <div style={{ width: `${Math.max(0, Math.min(100, r.pct))}%`, height: '100%', borderRadius: 2, background: r.color, transition: 'width .4s ease' }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </Col>
+        <Col xs={24} md={8}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+            <span style={{ fontSize: 12, color: token.colorTextTertiary }}>近 1 分钟</span>
+            <span style={{ fontSize: 12, color: token.colorTextTertiary }}>入 {fmtCompact(tokensIn1m)} · 出 {fmtCompact(tokensOut1m)}</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 2 }}>
+            <span style={{ fontSize: 24, lineHeight: '32px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{fmtCompact(tokens1m)}</span>
+            <span style={{ fontSize: 12, color: token.colorTextTertiary }}>tokens</span>
+          </div>
+          <div style={{ marginTop: 4 }}><SparkArea data={spark} /></div>
+          <div style={{ fontSize: 12, color: token.colorTextTertiary }}>近 30 秒每秒 tokens · 峰值 {fmtCompact(peak)}</div>
+        </Col>
+      </Row>
+      <div style={{ marginTop: 18, paddingTop: 14, borderTop: `1px solid ${token.colorSplit}`, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 20px', fontSize: 12, color: token.colorTextSecondary }}>
+        <span style={{ color: token.colorTextTertiary }}>Command Code 官方用量</span>
+        {officialToday && (
+          <span>今日 <b style={{ fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>{fmtCompact(officialTotal(officialToday))}</b> tokens
+            <span style={{ color: token.colorTextTertiary }}>（入 {fmtCompact(officialToday.totalTokensIn)} / 出 {fmtCompact(officialToday.totalTokensOut)} · {fmtNum(officialToday.totalCount)} 次）</span>
+          </span>
+        )}
+        {officialPeriod && (
+          <span>本账期 <b style={{ fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>{fmtCompact(officialTotal(officialPeriod))}</b> tokens
+            <span style={{ color: token.colorTextTertiary }}>（入 {fmtCompact(officialPeriod.totalTokensIn)} / 出 {fmtCompact(officialPeriod.totalTokensOut)} · {fmtNum(officialPeriod.totalCount)} 次）</span>
+          </span>
+        )}
+        {!officialToday && !officialPeriod && (
+          <span style={{ color: token.colorTextTertiary }}>
+            {account?.loggedIn
+              ? '官方用量暂未返回（后台每 60 秒刷新一次）'
+              : <>未绑定 Command Code 账号，<Link to="/account">去「账号」页绑定</Link> 后可查看官方账期用量</>}
+          </span>
+        )}
+      </div>
+    </Card>
+  );
+};
 
 export default function OverviewPage() {
   const [ov, setOv] = useState<Overview | null>(null);
@@ -111,6 +224,8 @@ export default function OverviewPage() {
           </KPI>
         </Col>
       </Row>
+
+      <TokenUsageCard ov={ov} />
 
       <Row gutter={[24, 24]}>
         <Col xs={24} xl={15}>

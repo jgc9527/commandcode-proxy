@@ -23,6 +23,13 @@ export interface RequestRecord {
   keyId: string | null;
   bytesIn: number;
   bytesOut: number;
+  // 以下字段仅单条详情（GET /admin/api/requests/:id）返回；列表与 SSE 摘要不含。
+  apiKey?: string;
+  upstreamKey?: string;
+  requestBody?: string;
+  responseBody?: string;
+  requestBodyTruncated?: boolean;
+  responseBodyTruncated?: boolean;
 }
 
 export interface Overview {
@@ -38,6 +45,15 @@ export interface Overview {
   errorRate1m: number;
   p50Ms: number | null;
   spark: { chat: number[]; responses: number[]; messages: number[] };
+  sparkTokens?: number[];
+  tokens1m?: number;
+  tokensIn1m?: number;
+  tokensOut1m?: number;
+  cachedTokens1m?: number;
+  tokens?: {
+    today: TokenTotals;
+    dayStart: number;
+  };
   retry: { rewinds: number; recovered: number };
   consecutiveTimeouts: number;
   upstream: {
@@ -53,6 +69,10 @@ export interface Overview {
   account?: AccountSummary;
 }
 
+export interface TokenTotals {
+  inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number; requests?: number;
+}
+
 /** 已登录的 Command Code 账号（来自 config.json 的 apiKey，不含密钥明文） */
 export interface AccountSummary {
   loggedIn: boolean;
@@ -65,6 +85,9 @@ export interface AccountSummary {
   planName?: string;
   planTier?: string;
   planStatus?: string;
+  credits?: AccountCredits;
+  usage?: AccountUsage;
+  todayUsage?: AccountUsage;
 }
 
 export interface AccountStartResult {
@@ -95,7 +118,7 @@ export interface AccountPlan {
 
 export interface AccountUsage {
   totalCount: number; totalCost: number; successRate: number; completedCount: number; failedCount: number;
-  totalTokensIn: number; totalTokensOut: number; totalCredits: number; periodBasis: string; periodStart?: number;
+  totalTokensIn: number; totalTokensOut: number; totalTokens?: number; totalCredits: number; periodBasis: string; periodStart?: number;
 }
 
 export interface AccountDetails {
@@ -162,6 +185,13 @@ export interface ConfigUpdateResult {
   restartRequired: string[]; fingerprintChanged: boolean;
 }
 
+export interface RequestLogStats {
+  count: number; dbBytes: number; walBytes: number;
+  maxCount: number; maxMb: number; bodyMaxKb: number;
+  path: string; oldestTs: number | null; newestTs: number | null;
+  available: boolean; fileExists: boolean;
+}
+
 export interface ModelPlanInfo {
   planId?: string; name?: string; tier?: string; tierWeight?: number; status?: string;
   monthlyCredits?: number | null; currentPeriodStart?: number; currentPeriodEnd?: number;
@@ -219,10 +249,10 @@ export const api = {
   account: () => req<AccountSummary>('GET', '/admin/api/account'),
   accountUnlink: () => req<{ ok: true }>('DELETE', '/admin/api/account'),
   overview: () => req<Overview>('GET', '/admin/api/overview'),
-  requests: (q: { protocol?: string; outcome?: string; model?: string; q?: string; limit?: number; before?: string } = {}) => {
+  requests: (q: { protocol?: string; outcome?: string; model?: string; q?: string; limit?: number; before?: string; from?: number; to?: number } = {}) => {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== '' && v !== 'all') p.set(k, String(v));
-    return req<{ items: RequestRecord[] }>('GET', '/admin/api/requests' + (p.toString() ? '?' + p : ''));
+    return req<{ items: RequestRecord[]; total?: number }>('GET', '/admin/api/requests' + (p.toString() ? '?' + p : ''));
   },
   request: (id: string) => req<RequestRecord>('GET', `/admin/api/requests/${id}`),
   keys: () => req<{ items: KeyState[]; maxInflight: number }>('GET', '/admin/api/keys'),
@@ -244,6 +274,7 @@ export const api = {
     return req<{ items: LogEntry[]; seq: number; cap: number; level: string }>('GET', '/admin/api/logs' + (p.toString() ? '?' + p : ''));
   },
   logsDownloadUrl: (level = 'all') => `/admin/api/logs/download?level=${encodeURIComponent(level)}`,
+  requestStats: () => req<RequestLogStats>('GET', '/admin/api/requests/stats'),
   // 代理访问密钥（sk-ccp-…）
   accessKeys: () => req<AccessKeysPayload>('GET', '/admin/api/access-keys'),
   createAccessKey: (body: { name: string; models: string[]; limits: AccessKeyLimits }) => req<AccessKeyCreateResult>('POST', '/admin/api/access-keys', body),

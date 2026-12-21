@@ -741,6 +741,12 @@ func (t *AnthropicSseTranslator) Finalize() ([]string, bool) {
 		"cache_creation_input_tokens":  t.cacheWriteTokens + carry.CacheWrite,
 		"input_tokens":                 inTok + carry.Input,
 	}
+	// 遥测口径：ctx.InputTokens 记录总输入（含缓存读取与缓存写入），OutputTokens / CachedInputTokens 为跨轮汇总；
+	// 响应体里的 input_tokens 仍按 Anthropic 契约只含非缓存部分。
+	t.ctx.InputTokens = inTok + t.cachedInputTokens + t.cacheWriteTokens + carry.Input + carry.Cached + carry.CacheWrite
+	t.ctx.OutputTokens = t.outputTokens + carry.Output
+	t.ctx.CachedInputTokens = t.cachedInputTokens + carry.Cached
+	t.ctx.CacheWriteTokens = t.cacheWriteTokens + carry.CacheWrite
 	if t.ctx.SearchCount > 0 {
 		finalUsage["server_tool_use"] = map[string]any{"web_search_requests": t.ctx.SearchCount}
 	}

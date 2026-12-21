@@ -2,17 +2,17 @@
 
 Command Code API 反代 + WebUI 控制台（v2）。兼容 OpenAI Chat Completions / Responses 与 Anthropic Messages；所有原反代能力（设备指纹、生命周期预请求、上游闪断重试、Web search、模型目录、流式翻译）全部保留，并新增：
 
-- **控制面 WebUI**（`/ui/`）：总览（数据流信号轨 + KPI + 实时请求）、账号（Command Code 账号绑定）、请求、密钥与设备指纹、模型、日志、配置（热生效）、接入指南、登录
+- **控制面 WebUI**（`/ui/`）：总览（数据流信号轨 + KPI + Token 用量 + 实时请求）、账号（Command Code 账号绑定）、请求、密钥与设备指纹、模型、日志、配置（热生效）、接入指南、登录
 - **管理面 API**（`/admin/api/*`）：单管理员令牌 + HttpOnly Cookie 会话，无 CORS 通配
-- **遥测**：请求环形缓冲（2000 条，仅元数据）、日志环（1000 行）、SSE `/admin/api/events`
+- **遥测**：请求记录持久化到 SQLite 数据库 `<CCP_ROOT>/requests.db`（纯 Go 驱动 modernc.org/sqlite，WAL；元数据 + 请求体/响应体各最多 64 KB（可配）+ 密钥明文，列表/SSE 只给摘要，详情 `GET /admin/api/requests/:id` 返回完整记录；保留条数 / 容量 / 正文捕获上限在「设置 → 请求记录」中配置，超出时淘汰最旧记录）、日志环（1000 行，不落盘）、SSE `/admin/api/events`
 - **运行时配置**：改配置立即写回 `config.json` 并热生效（仅 host/port 需重启）
-- **Go 后端 + 单文件可执行**：后端是零依赖 Go（`backend/`），前端构建产物用 `go:embed` 内嵌，`go build` 交叉编译成**一个静态二进制**（Linux x64 / arm64、Windows x64、macOS arm64，约 8–12 MB）
+- **Go 后端 + 单文件可执行**：后端是 Go（`backend/`，唯一第三方依赖是纯 Go 的 SQLite 驱动 `modernc.org/sqlite`，无 CGO），前端构建产物用 `go:embed` 内嵌，`go build` 交叉编译成**一个静态二进制**（Linux x64 / arm64、Windows x64、macOS arm64）
 
 > 原 v1 单文件版本与完整协议说明保留在 [README_legacy.md](./README_legacy.md)。
 
 ## 快速开始
 
-### 方式 A：Go 源码运行（Go ≥ 1.24，零依赖）
+### 方式 A：Go 源码运行（Go ≥ 1.24）
 
 ```bash
 go -C backend build -o bin/ccp-console ./cmd/ccp-console && ./backend/bin/ccp-console
@@ -73,7 +73,7 @@ ccp-console/
 │  └─ internal/
 │     ├─ config/             # 配置加载/校验/热重算/原子写回；首次生成 adminToken
 │     ├─ logging/            # 级别过滤 + 日志环 + SSE 订阅
-│     ├─ telemetry/          # 请求环、秒桶、窗口聚合
+│     ├─ telemetry/          # 请求环、秒桶、窗口聚合、SQLite 持久化（requests.db：写入 / 裁剪 / 统计 / 旧 jsonl 迁移）
 │     ├─ state/ util/ httpx/ apierr/
 │     ├─ fingerprint/ keystore/ envelope/ upstream/
 │     ├─ translate/          # common / openai / anthropic / responses 翻译器
@@ -85,7 +85,7 @@ ccp-console/
 │  └─ src/{app.tsx,access.ts,services/admin.ts,hooks/useAdminEvents.ts,components/SignalRail.tsx,components/kit.tsx,pages/*}
 ├─ scripts/embed-ui.mjs      # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json + 原文件）
 ├─ scripts/build-bin.mjs     # go build 交叉编译 → dist-bin/ccp-console-*
-├─ test/                     # 原 173 个测试 + admin.test.mjs（控制面测试），共 185 个，走 mock 上游
+├─ test/                     # Go 二进制 + loopback mock 上游测试（控制面 / 遥测 / 持久化 等）
 ├─ config.json               # 运行时配置（首次启动写入 adminToken）
 └─ .github/workflows/build.yml
 ```
@@ -122,6 +122,9 @@ ccp-console/
 | `adminToken` | `CC_ADMIN_TOKEN` | 首次自动生成 | 控制台管理令牌 |
 | `apiKey` | — | `""` | 在控制台「账号」页绑定的 Command Code 账号密钥（请求未带 `Authorization`/`x-api-key` 时兜底；不在界面回显明文） |
 | `requireAccessKey` | `CC_REQUIRE_ACCESS_KEY` | `false` | 开启后 `/v1/*` 只接受控制台签发的 `sk-ccp-…` 访问密钥（见「密钥」页）；关闭时 `user_…` 密钥与 `apiKey` 兜底仍可用 |
+| `requestLogMaxCount` | `CC_REQUEST_LOG_MAX_COUNT` | `2000` | 请求记录（SQLite `requests.db`）最多保留条数，超出淘汰最旧；`0` = 不限（在「设置 → 请求记录」中配置，热生效） |
+| `requestLogMaxMb` | `CC_REQUEST_LOG_MAX_MB` | `64` | 数据库最大占用 MB，超出按最旧记录淘汰直到不超过上限；`0` = 不限 |
+| `requestLogBodyMaxKb` | `CC_REQUEST_LOG_BODY_MAX_KB` | `64` | 单条请求体 / 响应体各自最多捕获 KB（1–1024），超出截断并标记 `*Truncated` |
 
 环境变量永远优先于 config.json；被环境变量覆写的字段在 UI 里置灰只读。
 
@@ -136,8 +139,8 @@ ccp-console/
 - `GET /admin/api/account/details[?refresh=1]`（需登录）→ 账号详情：`binding`（密钥掩码/绑定方式/时间）、`account`（whoami 身份 + orgId）、`plan`（订阅 planId/展示名/层级/权重/账期）、`credits`（月额度余额/已购/赠送/5 小时窗口/每周窗口，未上报字段以 `*Reported:false` 表达）、`usage`（账期用量）、`todayUsage`（本地零点起，仅当服务端回显的 `periodStart` 与请求起点一致才采纳）、`failures`、`blocked`（五个端点全失败时归类 `invalid-key | service-unavailable | invalid-response | network`）。成功结果缓存 30s，`usage/summary` 不进缓存；`refresh=1` 强制回源
 - `POST /admin/api/account/token {apiKey}`（需登录）→ 用 `GET {apiBase}/v1/whoami` 校验后保存（手动粘贴 API 密钥）
 - `GET/DELETE /admin/api/account` → 当前已绑定的 Command Code 账号摘要（不含密钥）/ 解除绑定
-- `GET /admin/api/overview` · `GET /admin/api/events`（SSE：`metrics` 1s / `request` / `log`）
-- `GET /admin/api/requests[?protocol=&outcome=&model=&q=&limit=&before=]` · `GET /admin/api/requests/:id`
+- `GET /admin/api/overview` · `GET /admin/api/events`（SSE：`metrics` 1s / `request` / `log`）。`overview` 含 token 用量：`tokens.today{inputTokens,outputTokens,cachedTokens,totalTokens,requests}`（本地零点起代理遥测累计；重启后从 `requests.db` 重建，不丢；`totalTokens = inputTokens + outputTokens`，`inputTokens` 为总输入，含缓存读取）、`tokens.dayStart`（本地零点毫秒时间戳）、`tokens1m / tokensIn1m / tokensOut1m / cachedTokens1m`（近 1 分钟）、`sparkTokens`（近 60 秒每秒 tokens，旧→新）；绑定 Command Code 账号后 `account.usage`（本账期）/ `account.todayUsage`（今日）从 60s 缓存返回官方用量摘要（`totalTokensIn / totalTokensOut / totalTokens / totalCount / totalCost / totalCredits …`），总览每次刷新会在后台低频预热（缺失或超过 60s 才回源，不阻塞响应）
+- `GET /admin/api/requests[?protocol=&outcome=&model=&q=&limit=&before=&from=&to=]`（摘要；数据来自 SQLite 数据库 `requests.db`，按当前条数/容量上限裁剪；`from` / `to` 为按记录时间 `ts` 筛选的闭区间，支持 Unix 毫秒时间戳或 ISO-8601（RFC3339 / 纯日期 `YYYY-MM-DD`，纯日期作为 `to` 时取本地当天 23:59:59.999）；非法值或 `from > to` 返回 400；响应 `{items, total}`，`total` 是满足全部条件的记录总数，不受 `limit` / `before` 影响）· `GET /admin/api/requests/:id`（完整记录：含 `apiKey` 密钥明文、`upstreamKey` 上游账号密钥、`requestBody`、`responseBody`，正文各最多 `requestLogBodyMaxKb`（默认 64 KB），超出时 `*Truncated:true`）· `GET /admin/api/requests/stats`（占用与限制：`count / dbBytes / walBytes / maxCount / maxMb / bodyMaxKb / path / oldestTs / newestTs / available`）
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
@@ -168,6 +171,37 @@ ccp-console/
 | `CC_LOGIN_CALLBACK_SCOPE` | `loopback` | `loopback` = 独立回环监听器；`console` = 回调挂在控制台监听器的 `/callback` 上 |
 | `CC_LOGIN_CALLBACK_HOST` | `127.0.0.1` | 授权地址里回调 URL 的主机名（监听始终在 `127.0.0.1`） |
 | `CC_STUDIO_BASE` | 按 apiBase 推导 | Studio 基址（测试/私有部署覆盖） |
+
+## 总览 · Token 用量
+
+总览页（`/ui/overview`）KPI 下方是「Token 用量」卡，分三层：
+
+- **今日合计**：`totalTokens`（输入 + 输出）、请求数、输入/输出占比条；数据来自代理请求遥测（本地零点起累计；记录持久化在 SQLite `requests.db`，进程重启后重建，不丢），标题右侧显示统计起点。
+- **输入 / 输出 / 缓存读取**：各自数值、占总用量比例与进度条；缓存读取显示占输入的命中率。遥测口径的输入 tokens 含缓存读取与缓存写入（Anthropic `/v1/messages` 同样按总输入记录，响应体里的 `usage.input_tokens` 仍只含非缓存部分）。
+- **近 1 分钟**：近 60 秒 tokens 总量、入/出、近 30 秒每秒 tokens 面积图与峰值。
+- **Command Code 官方用量**：底部一行显示官方账期（本账期）与今日 token 用量（入/出/次数），来自绑定账号后的缓存；未绑定则提示去「账号」页绑定。
+
+## 请求记录 · SQLite 持久化、大小限制与按时间筛选
+
+请求记录（遥测）持久化在 SQLite 数据库 `<CCP_ROOT>/requests.db`（`CCP_ROOT` 未设置时为可执行文件所在目录；Docker 中为 `/app`，Linux 一键安装为 `/var/lib/ccp-console`）：
+
+- **存储**：纯 Go 驱动 `modernc.org/sqlite`（无 CGO），WAL 日志 + `synchronous=NORMAL` + `busy_timeout(5000)` + `auto_vacuum(FULL)`（删除即缩页）。每条请求结束时（含鉴权失败、流式与非流式）写入一行完整记录（元数据 + 请求体/响应体 + 密钥明文）。
+- **大小限制**（「设置 → 请求记录」标签页，或 `config.json` / 环境变量，保存后**热生效**）：
+  - `requestLogMaxCount`（默认 2000 条，`0` = 不限）：超过后从最旧记录开始淘汰；
+  - `requestLogMaxMb`（默认 64 MB，`0` = 不限）：数据库页占用超过上限时按最旧记录分批删除，直到不超过上限（按 `page_count × page_size` 实测，auto_vacuum FULL 下会真正缩页）；
+  - `requestLogBodyMaxKb`（默认 64 KB，1–1024）：单条请求体 / 响应体各自最多捕获的字节数，超出截断并标记 `requestBodyTruncated` / `responseBodyTruncated`，只影响之后的新请求。
+  - 写入与淘汰在同一逻辑流程内完成；启动时也会按当前限制裁剪一次。设置页显示当前占用（条数、数据库大小、时间范围、文件路径）。
+- **重启**：数据库与 WAL 由 SQLite 保证持久；启动时恢复 ID 序号、按当前限制裁剪并载入内存环（供延迟统计与降级回退）。今日 token 累计直接从数据库重建。收到 `SIGINT` / `SIGTERM` 或自更新重启时执行 `wal_checkpoint(TRUNCATE)` 并关闭连接。
+- **迁移**：旧版 `requests.jsonl` 存在且数据库为空时，启动时自动导入最近记录（坏行跳过），旧文件改名为 `requests.jsonl.migrated` 保留。
+- **降级**：数据库无法打开或写入失败时只记录限频告警（`request records persist failed` / `request records database unavailable, using memory only`），代理请求不受影响，查询/详情退回内存环；`GET /admin/api/requests/stats` 的 `available` 为 `false`。
+- **安全**：`requests.db` 含明文密钥与请求/响应正文，请限制文件访问权限并妥善备份；列表接口与 SSE 只返回摘要（剥离密钥与正文），只有 `GET /admin/api/requests/:id` 返回完整记录。Docker 部署请把数据目录挂载为卷（例如 `- ./data:/app`），否则容器重建后请求记录会随容器文件系统一起丢失。
+- **不持久化**：日志环（1000 行）与近 1 分钟秒桶统计只在内存中，重启后清零。
+
+「请求」页（`/ui/requests`）顶部工具栏有日期时间范围选择器（`DatePicker.RangePicker`，精确到秒，本地时区）：
+
+- **时间范围**：左侧「开始时间」/「结束时间」两个输入框，可直接键入 `YYYY-MM-DD HH:mm:ss`；也可点开面板选日期 + 时分秒列；面板左侧提供预设「今天 / 昨天 / 最近 1 小时 / 最近 24 小时 / 近 7 天 / 近 30 天」（按天取 00:00:00–23:59:59，按小时取当前时刻往前推）。
+- **服务端筛选**：范围变化即带 `from` / `to` 重新请求 `GET /admin/api/requests`（不是只过滤当前页），并可与协议、结果、关键字组合；起止颠倒时自动按时间先后整理。实时（SSE）推来的新请求同样按当前时间范围过滤，范围之外的不进入列表。
+- **反馈**：有筛选时工具栏出现「清除时间」；页面底部显示「时间 … · 当前筛选 N 条」，N 取服务端返回的 `total`（若超过已载入的最新 500 条会提示缩小范围）；空状态会写出当前筛选区间并提供「清除时间筛选」。列表时间列改为 `MM-DD HH:mm:ss`（跨年带年份，悬停看完整时间）。
 
 ## 账号详情与套餐化模型列表
 
@@ -216,7 +250,7 @@ ccp-console/
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（207 个测试，启动 Go 二进制 + loopback mock 上游）
+npm test             # node --test test/*.test.mjs（启动 Go 二进制 + loopback mock 上游，无需真 key；含 SQLite 持久化与限制测试）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```
