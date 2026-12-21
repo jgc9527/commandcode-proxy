@@ -185,7 +185,7 @@ else
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; rm -f "${INSTALL_DIR}/.${BIN_NAME}.install"' EXIT
 
 say "下载 ${ASSET}（${VERSION}）…"
 DL "${BASE}/${ASSET}" "${TMP}/${ASSET}" || die "下载失败：${BASE}/${ASSET}"
@@ -220,7 +220,12 @@ fi
 # ── 安装 ──
 say "安装到 ${INSTALL_DIR} …"
 mkdir -p "$INSTALL_DIR" "$DATA_DIR"
-install -m 0755 "${TMP}/${ASSET}" "${INSTALL_DIR}/${BIN_NAME}"
+# 先装到同目录临时名再原子改名：服务运行中也能安全替换旧二进制（避免 Text file busy）
+install -m 0755 "${TMP}/${ASSET}" "${INSTALL_DIR}/.${BIN_NAME}.install"
+mv -f "${INSTALL_DIR}/.${BIN_NAME}.install" "${INSTALL_DIR}/${BIN_NAME}"
+# 自更新需要在安装目录创建 .new / .old 并原子替换二进制：目录属主交给服务用户
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
+chmod 0755 "$INSTALL_DIR"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
 chmod 0700 "$DATA_DIR"
 # 保留 LICENSE（如果 Release 里有）—— 本仓库 Release 只发布二进制与校验和，此处跳过。
@@ -242,6 +247,7 @@ Group=${SERVICE_USER}
 Environment=CCP_ROOT=${DATA_DIR}
 Environment=PORT=${PORT}
 Environment=HOST=${HOST}
+Environment=CCP_UPDATE_RESTART_MODE=systemd
 ExecStart=${INSTALL_DIR}/${BIN_NAME}
 Restart=on-failure
 RestartSec=2
@@ -249,7 +255,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${DATA_DIR}
+ReadWritePaths=${DATA_DIR} ${INSTALL_DIR}
 LimitNOFILE=65535
 
 [Install]
@@ -257,7 +263,9 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}"
+systemctl enable "${SERVICE_NAME}"
+# 用 restart 而非 enable --now：已运行的服务也会加载新的二进制与 unit（ReadWritePaths 等）
+systemctl restart "${SERVICE_NAME}"
 
 # ── 等待启动并打印信息 ──
 say "等待服务启动 …"

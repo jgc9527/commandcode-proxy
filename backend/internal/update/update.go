@@ -15,6 +15,7 @@
 //	CC_UPDATE_API_BASE         GitHub API 基址，默认 https://api.github.com（测试/镜像）
 //	CC_UPDATE_INTERVAL_MS      后台检查间隔，默认 6h；0 = 只按需检查
 //	CC_UPDATE_NO_RESTART=1     仅下载/校验/替换，不重启（测试用）
+//	CCP_UPDATE_RESTART_MODE    重启方式：systemd（退出非零码交由 systemd 重启，安装脚本会设置）| spawn（默认）
 package update
 
 import (
@@ -329,6 +330,13 @@ func Apply() error {
 	if !info.CanApply || info.AssetName == "" {
 		return errors.New("当前平台没有可用的发布资产或缺少 checksums.txt")
 	}
+	exe, err := executablePath()
+	if err != nil {
+		return errors.New("无法定位当前可执行文件：" + err.Error())
+	}
+	if err := checkInstallDirWritable(filepath.Dir(exe)); err != nil {
+		return err
+	}
 	applying = true
 	status = Status{Phase: "downloading", Total: info.AssetSize, TargetVersion: info.LatestVersion}
 	target := info.LatestVersion
@@ -359,13 +367,15 @@ func failUpdate(msg string) {
 }
 
 func runApply(target string) {
-	exe, err := os.Executable()
+	exe, err := executablePath()
 	if err != nil {
 		failUpdate("无法定位当前可执行文件：" + err.Error())
 		return
 	}
-	if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil {
-		exe = resolved
+	installDir := filepath.Dir(exe)
+	if err := checkInstallDirWritable(installDir); err != nil {
+		failUpdate(err.Error())
+		return
 	}
 	newPath := exe + ".new"
 	oldPath := exe + ".old"
@@ -397,7 +407,11 @@ func runApply(target string) {
 	}
 	if err := downloadFile(assetURL, newPath, assetSize); err != nil {
 		_ = os.Remove(newPath)
-		failUpdate("下载失败：" + err.Error())
+		if isFsWriteError(err) {
+			failUpdate("下载失败：" + explainInstallDirError(installDir, err).Error())
+		} else {
+			failUpdate("下载失败：" + err.Error())
+		}
 		return
 	}
 	setPhase("verifying", -1, assetSize, "")
@@ -421,7 +435,11 @@ func runApply(target string) {
 	setPhase("applying", -1, assetSize, "")
 	if err := swapBinary(exe, newPath, oldPath); err != nil {
 		_ = os.Remove(newPath)
-		failUpdate("替换可执行文件失败：" + err.Error())
+		if isFsWriteError(err) {
+			failUpdate("替换可执行文件失败：" + explainInstallDirError(installDir, err).Error())
+		} else {
+			failUpdate("替换可执行文件失败：" + err.Error())
+		}
 		return
 	}
 	if cfg.noRestart {
@@ -434,12 +452,23 @@ func runApply(target string) {
 		return
 	}
 	setPhase("restarting", assetSize, assetSize, "")
+	if restartMode() == "systemd" {
+		// systemd 服务由 Restart=on-failure 托管：直接退出非零码，由 systemd 拉起新二进制。
+		// 自行 spawn 的子进程仍留在服务 cgroup 内，会随主进程退出被 systemd 清理。
+		logging.Log("info", "Self update applied, exiting for systemd restart", map[string]any{"version": target})
+		shutdownAndExit(1)
+	}
 	if err := spawnRestarted(exe); err != nil {
 		restoreBinary(exe, oldPath)
 		failUpdate("启动新版本失败：" + err.Error())
 		return
 	}
 	logging.Log("info", "Self update applied, restarting", map[string]any{"version": target})
+	shutdownAndExit(0)
+}
+
+// shutdownAndExit 关闭当前监听并刷盘后退出；code=1 用于通知 systemd 重启服务。
+func shutdownAndExit(code int) {
 	mu.Lock()
 	hook := restartFn
 	mu.Unlock()
@@ -448,7 +477,7 @@ func runApply(target string) {
 		hook()
 		time.Sleep(500 * time.Millisecond)
 	}
-	os.Exit(0)
+	os.Exit(code)
 }
 
 func swapBinary(exe, newPath, oldPath string) error {

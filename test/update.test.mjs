@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, copyFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startProxy, allocPort, REPO } from './helpers.mjs';
@@ -252,6 +252,30 @@ test('自更新：SHA-256 不匹配时不替换二进制，状态进入 error', 
     assert.equal(existsSync(bin.dst + '.old'), false);
     assert.equal((await fetch(s.proxy.base + '/health')).status, 200);
   } finally {
+    await s.proxy.kill();
+    await release.close();
+    rmSync(bin.dir, { recursive: true, force: true });
+    rmSync(s.cfgDir, { recursive: true, force: true });
+  }
+});
+
+test('自更新：安装目录不可写时在下载前返回明确错误且不改动二进制', {
+  skip: process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0),
+}, async () => {
+  const bin = copyBinary();
+  const release = await startReleaseServer({ version: 'v9.9.9' });
+  const s = await startUpdateProxy({ release, bin });
+  try {
+    chmodSync(bin.dir, 0o555);
+    const applied = await applyUpdate(s.proxy);
+    assert.equal(applied.status, 400, JSON.stringify(applied.body));
+    assert.match(applied.body.error, /写权限|只读|不可写/);
+    assert.equal(release.state.downloads, 0, '目录不可写时不应先下载更新包');
+    assert.deepEqual(readFileSync(bin.dst), bin.original, '不得改动原二进制');
+    const st = await statusOf(s.proxy);
+    assert.equal(st.phase, 'idle');
+  } finally {
+    try { chmodSync(bin.dir, 0o755); } catch { /* ignore */ }
     await s.proxy.kill();
     await release.close();
     rmSync(bin.dir, { recursive: true, force: true });

@@ -42,7 +42,7 @@ docker compose up -d               # 或 docker build -t ccp-console . && docker
 curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash
 ```
 
-脚本会：识别架构 → 从 GitHub Releases 下载 `ccp-console-linux-{x64,arm64}` 与 `checksums.txt`（TTY 下显示进度条：百分比 / 已下载 / 速度 / 剩余时间；非交互环境自动静默）→ **强制校验 SHA-256** → 创建系统用户 `ccp` 与数据目录 `/var/lib/ccp-console`（`0700`）→ 安装到 `/opt/ccp-console` → 写入并启用 `ccp-console.service`（`CCP_ROOT` 指向数据目录）→ 启动后打印控制台地址与首次生成的 `adminToken`。
+脚本会：识别架构 → 从 GitHub Releases 下载 `ccp-console-linux-{x64,arm64}` 与 `checksums.txt`（TTY 下显示进度条：百分比 / 已下载 / 速度 / 剩余时间；非交互环境自动静默）→ **强制校验 SHA-256** → 创建系统用户 `ccp` 与数据目录 `/var/lib/ccp-console`（`0700`）→ 安装到 `/opt/ccp-console`（目录属主设为 `ccp`，供服务内自更新写入）→ 写入并启用 `ccp-console.service`（`CCP_ROOT` 指向数据目录，`ReadWritePaths` 包含数据目录与安装目录）→ 重启服务（重复执行脚本即原地升级）→ 启动后打印控制台地址与首次生成的 `adminToken`。
 
 可选环境变量：`CCP_VERSION=v2.0.0`（默认 latest）、`CCP_INSTALL_DIR`、`CCP_DATA_DIR`、`CCP_PORT`（默认 3050）、`CCP_HOST`、`CCP_REPO`、`CCP_RELEASE_BASE`（镜像/内网基址）；卸载 `sudo bash install-linux.sh --uninstall`。
 
@@ -228,11 +228,11 @@ ccp-console/
 控制台会定期检查 GitHub Release（默认 `jgc9527/commandcode-proxy`）。发现新版本时，登录后的任意页面会自动弹出更新窗口（每个版本只自动弹一次；也可在「配置 · 版本与更新」手动检查）：
 
 1. 按当前平台选择发布资产（`ccp-console-windows-x64.exe` / `ccp-console-linux-x64` / `ccp-console-linux-arm64` / `ccp-console-darwin-arm64`）；
-2. 下载到可执行文件旁并校验发布附带的 `checksums.txt`（SHA-256）；
+2. 预检可执行文件所在目录可写（只读文件系统 / 权限不足会在下载前直接给出修复提示），下载到可执行文件旁并校验发布附带的 `checksums.txt`（SHA-256）；
 3. 备份旧二进制（Windows 重命名为 `<exe>.old`，Unix 复制一份）后原子替换；
-4. 启动新进程（带 `CCP_UPDATE_RESTART=1`，在旧端口释放前重试监听），关闭当前监听并退出；下次启动会清理 `.old` / `.new` 残留。
+4. 重启服务：systemd 部署（安装脚本设置 `CCP_UPDATE_RESTART_MODE=systemd`，unit 使用 `Restart=on-failure`）由进程退出非零码交给 systemd 拉起新二进制；其他部署直接启动新进程（带 `CCP_UPDATE_RESTART=1`，在旧端口释放前重试监听）并退出；下次启动会清理 `.old` / `.new` 残留。
 
-- 更新由控制台进程自身完成，要求运行用户对可执行文件所在目录有写权限；容器/系统服务部署时容器内替换不会改变宿主镜像，建议仍通过镜像或服务管理器升级。
+- 更新由控制台进程自身完成，要求运行用户对可执行文件所在目录有写权限；Linux 一键安装脚本已把 `/opt/ccp-console` 属主设为 `ccp` 并把该目录加入 systemd 的 `ReadWritePaths`。**旧版脚本安装的实例**需重新运行一次安装脚本（`curl -fsSL https://raw.githubusercontent.com/jgc9527/commandcode-proxy/master/scripts/install-linux.sh | sudo bash`）修复目录权限与 unit 后，界面内自更新才可用；容器/系统服务部署时容器内替换不会改变宿主镜像，建议仍通过镜像或服务管理器升级。
 - 更新后服务会重启；控制台会话保存在内存中，需要重新登录（`adminToken` 不变）。
 - 校验失败或资产缺失会保留旧二进制并返回错误，不会覆盖；GitHub API 不可达时只记录检查错误，不影响代理运行。
 
@@ -243,6 +243,7 @@ ccp-console/
 | `CC_UPDATE_API_BASE` | `https://api.github.com` | GitHub API 基址（测试/镜像） |
 | `CC_UPDATE_INTERVAL_MS` | `21600000`（6h） | 后台检查间隔；`0` = 只在打开页面 / 手动检查时检查 |
 | `CC_UPDATE_NO_RESTART` | — | 测试用：只下载/校验/替换，不重启 |
+| `CCP_UPDATE_RESTART_MODE` | 自动检测 | `systemd` = 退出非零码交由 systemd 重启（安装脚本写入 unit）；`spawn` = 自行拉起新进程；未设置时检测到 `INVOCATION_ID` 即按 `systemd` 处理 |
 
 ## 构建
 
