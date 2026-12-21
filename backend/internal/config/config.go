@@ -22,7 +22,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.5.1"
+const AppVersion = "2.5.2"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -59,6 +59,7 @@ type Config struct {
 	WebSearchTimeoutMs     int               `json:"webSearchTimeoutMs"`
 	StreamIdleMs           int               `json:"streamIdleMs"`
 	NonstreamIdleMs        int               `json:"nonstreamIdleMs"`
+	FirstTokenTimeoutMs    int               `json:"firstTokenTimeoutMs"`
 	UpstreamRetryMax       int               `json:"upstreamRetryMax"`
 	UpstreamRetryBaseMs    int               `json:"upstreamRetryBaseMs"`
 	MaxInflight            int               `json:"maxInflight"`
@@ -78,6 +79,7 @@ type Config struct {
 	MaxBodySize            int64         `json:"-"`
 	StreamIdleTimeoutMs    int           `json:"-"`
 	NonstreamIdleTimeoutMs int           `json:"-"`
+	FirstTokenTimeoutEff   int           `json:"-"`
 	UpstreamRetryMaxEff    int           `json:"-"`
 	UpstreamRetryBaseMsEff int           `json:"-"`
 	MaxInflightEff         int           `json:"-"`
@@ -96,7 +98,7 @@ var defaultKeys = []string{
 	"upstreamProxy", "fingerprintSalt", "deviceProjectDir", "cliMode", "cliSessionMode",
 	"emptySystemPlaceholder", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
 	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides", "requireAccessKey",
-	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "upstreamRetryMax",
+	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "firstTokenTimeoutMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
 	"maxToolImageMb", "keepaliveTimeoutMs", "cliVersion", "cliVersionRefreshMs",
 	"cliVersionUrl", "requestLogMaxCount", "requestLogMaxMb", "requestLogBodyMaxKb", "adminToken",
@@ -144,6 +146,7 @@ var envMap = map[string]envSpec{
 	"webSearchTimeoutMs":     {"CC_WEB_SEARCH_TIMEOUT_MS", parseEnvInt},
 	"streamIdleMs":           {"CC_STREAM_IDLE_MS", parseEnvInt},
 	"nonstreamIdleMs":        {"CC_NONSTREAM_IDLE_MS", parseEnvInt},
+	"firstTokenTimeoutMs":    {"CC_FIRST_TOKEN_TIMEOUT_MS", parseEnvInt},
 	"upstreamRetryMax":       {"CC_UPSTREAM_RETRY_MAX", parseEnvInt},
 	"upstreamRetryBaseMs":    {"CC_UPSTREAM_RETRY_BASE_MS", parseEnvInt},
 	"maxInflight":            {"CC_MAX_INFLIGHT", parseEnvInt},
@@ -218,6 +221,7 @@ func defaultConfig() *Config {
 		WebSearchTimeoutMs:     8000,
 		StreamIdleMs:           30000,
 		NonstreamIdleMs:        90000,
+		FirstTokenTimeoutMs:    300000,
 		UpstreamRetryMax:       2,
 		UpstreamRetryBaseMs:    400,
 		MaxBodyMb:              100,
@@ -420,6 +424,11 @@ func setField(cfg *Config, key string, v any) bool {
 			cfg.NonstreamIdleMs = n
 			return true
 		}
+	case "firstTokenTimeoutMs":
+		if n, ok := toInt(v); ok {
+			cfg.FirstTokenTimeoutMs = n
+			return true
+		}
 	case "upstreamRetryMax":
 		if n, ok := toInt(v); ok {
 			cfg.UpstreamRetryMax = n
@@ -542,6 +551,8 @@ func fieldValue(cfg *Config, key string) any {
 		return cfg.StreamIdleMs
 	case "nonstreamIdleMs":
 		return cfg.NonstreamIdleMs
+	case "firstTokenTimeoutMs":
+		return cfg.FirstTokenTimeoutMs
 	case "upstreamRetryMax":
 		return cfg.UpstreamRetryMax
 	case "upstreamRetryBaseMs":
@@ -683,6 +694,7 @@ func applyRuntime(cfg *Config) {
 	cfg.MaxBodySize = int64(positiveInt(cfg.MaxBodyMb, 100)) * 1024 * 1024
 	cfg.StreamIdleTimeoutMs = positiveInt(cfg.StreamIdleMs, 30000)
 	cfg.NonstreamIdleTimeoutMs = positiveInt(cfg.NonstreamIdleMs, 90000)
+	cfg.FirstTokenTimeoutEff = positiveInt(cfg.FirstTokenTimeoutMs, 300000)
 	cfg.UpstreamRetryMaxEff = nonNegativeInt(cfg.UpstreamRetryMax, 2)
 	cfg.UpstreamRetryBaseMsEff = positiveInt(cfg.UpstreamRetryBaseMs, 400)
 	cfg.MaxInflightEff = positiveInt(cfg.MaxInflight, 0)
@@ -801,6 +813,7 @@ var fieldRules = map[string]fieldRule{
 	"webSearchTimeoutMs":     {kind: "int", min: 1, hasMin: true},
 	"streamIdleMs":           {kind: "int", min: 1, hasMin: true},
 	"nonstreamIdleMs":        {kind: "int", min: 1, hasMin: true},
+	"firstTokenTimeoutMs":    {kind: "int", min: 1, hasMin: true},
 	"upstreamRetryMax":       {kind: "int", min: 0, hasMin: true},
 	"upstreamRetryBaseMs":    {kind: "int", min: 1, hasMin: true},
 	"maxInflight":            {kind: "int", min: 0, hasMin: true},

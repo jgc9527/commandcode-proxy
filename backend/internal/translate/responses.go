@@ -660,6 +660,9 @@ func (t *ResponsesSseTranslator) Started() bool { return t.createdSent }
 // HasOutput 是否产出过 output item。
 func (t *ResponsesSseTranslator) HasOutput() bool { return t.outputIndex > 0 || len(t.doneItems) > 0 }
 
+// SawOutput 是否已产出过内容（与 HasOutput 相同，供首字超时判断）。
+func (t *ResponsesSseTranslator) SawOutput() bool { return t.HasOutput() }
+
 // StopReason 返回 finishReason。
 func (t *ResponsesSseTranslator) StopReason() string { return t.finishReason }
 

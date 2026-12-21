@@ -26,8 +26,9 @@ const F: FieldDef[] = [
   { key: 'requireAccessKey', label: '强制访问密钥', desc: '开启后 /v1/* 只接受控制台签发的 sk-ccp-… 访问密钥（在「密钥」页创建）；关闭时仍允许 user_ 密钥与账号兜底。', tab: 'access', kind: 'bool' },
   { key: 'maxBodyMb', label: '请求体上限', desc: '超过返回 413；单请求内存峰值约为体积的 5–7 倍。', tab: 'limits', kind: 'int', unit: 'MB' },
   { key: 'maxInflight', label: '在途上限', desc: '超过返回 503 + Retry-After: 5；/health 与 / 除外；0 = 不限。', tab: 'limits', kind: 'int', unit: '个' },
-  { key: 'streamIdleMs', label: '流式空闲超时', desc: '仅计等待上游数据的时长，收到数据即重置。', tab: 'limits', kind: 'int', unit: 'ms' },
-  { key: 'nonstreamIdleMs', label: '非流式空闲超时', desc: '非流式请求等待上游完成的上限。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'streamIdleMs', label: '流式空闲超时', desc: '首字产出之后，等待上游下一段数据的最长时间（收到数据即重置）；超时返回 429 让客户端重试。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'nonstreamIdleMs', label: '非流式空闲超时', desc: '非流式请求在首字产出之后等待上游完成的最长时间；超时返回 429。', tab: 'limits', kind: 'int', unit: 'ms' },
+  { key: 'firstTokenTimeoutMs', label: '首字超时', desc: '上游尚未产出任何输出（首字之前）的最长等待时间。推理模型长上下文预填充常超过 30s，默认 300000（5 分钟）；首字出现后改用上面的空闲超时。', tab: 'limits', kind: 'int', unit: 'ms' },
   { key: 'upstreamRetryMax', label: '上游重试次数', desc: '仅在尚未向下游写出任何字节时重试；0 = 关闭。', tab: 'limits', kind: 'int', unit: '次' },
   { key: 'upstreamRetryBaseMs', label: '重试退避基数', desc: '实际退避 = 基数 × 尝试序号。', tab: 'limits', kind: 'int', unit: 'ms' },
   { key: 'clientDrainTimeoutMs', label: '客户端背压超时', desc: '客户端既不读也不断开超过此时长即断开；0 = 关闭。', tab: 'limits', kind: 'int', unit: 'ms' },
@@ -223,6 +224,6 @@ function fmtBytes(n?: number | null): string {
 }
 
 function envNameOf(key: string): string {
-  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', requestLogMaxCount: 'CC_REQUEST_LOG_MAX_COUNT', requestLogMaxMb: 'CC_REQUEST_LOG_MAX_MB', requestLogBodyMaxKb: 'CC_REQUEST_LOG_BODY_MAX_KB', adminToken: 'CC_ADMIN_TOKEN' };
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', firstTokenTimeoutMs: 'CC_FIRST_TOKEN_TIMEOUT_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', requestLogMaxCount: 'CC_REQUEST_LOG_MAX_COUNT', requestLogMaxMb: 'CC_REQUEST_LOG_MAX_MB', requestLogBodyMaxKb: 'CC_REQUEST_LOG_BODY_MAX_KB', adminToken: 'CC_ADMIN_TOKEN' };
   return m[key] || key;
 }

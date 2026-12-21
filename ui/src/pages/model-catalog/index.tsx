@@ -3,6 +3,7 @@ import { Alert, Button, Card, Col, Drawer, Input, Row, Segmented, Select, Switch
 import { DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons';
 import { api, type AnnotatedModel, type ModelsPayload } from '@/services/admin';
 import { Mono, fmtAgo } from '@/components/kit';
+import { copyToClipboard } from '@/utils/clipboard';
 
 const TIER_COLORS: Record<string, string> = { go: 'green', goat: 'blue', pro: 'purple', provider: 'orange', max: 'red' };
 const OVERRIDE_OPTIONS = [
@@ -207,7 +208,7 @@ export default function ModelsPage() {
                       </span>
                     </td>
                     <td style={{ padding: '11px 10px', borderBottom: '1px solid ' + token.colorBorderSecondary, textAlign: 'right' }}>
-                      <Button type="text" size="small" onClick={() => { navigator.clipboard?.writeText(m.id).then(() => msg.success('已复制 ' + m.id)).catch(() => {}); }}>复制 ID</Button>
+                      <Button type="text" size="small" onClick={() => { copyToClipboard(m.id).then((ok) => { if (ok) msg.success('已复制 ' + m.id); else msg.error('复制失败：浏览器禁止访问剪贴板，请手动选中复制'); }); }}>复制 ID</Button>
                     </td>
                   </tr>
                 );

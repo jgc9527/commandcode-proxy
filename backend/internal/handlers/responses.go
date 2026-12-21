@@ -212,14 +212,21 @@ func responsesStream(c *Ctx, actx context.Context, acancel context.CancelFunc, c
 	lr := startLineReader(ccResp.Body)
 	defer func() { lr.close(); _ = ccResp.Body.Close() }()
 	for {
-		line, done, err := lr.next(cfg.StreamIdleTimeoutMs)
+		// 首字超时：上游尚未产出任何 output item 时用更宽松的 FirstTokenTimeout，
+		// 产出后切回 StreamIdleTimeout 检测中途卡死。
+		idleMs := cfg.StreamIdleTimeoutMs
+		firstToken := !tr.SawOutput()
+		if firstToken {
+			idleMs = cfg.FirstTokenTimeoutEff
+		}
+		line, done, err := lr.next(idleMs)
 		if err != nil {
 			if *aborted {
 				return
 			}
 			if errors.Is(err, httpx.ErrIdleTimeout) {
 				logging.Log("warn", "Stream idle timeout", map[string]any{
-					"path": "/v1/responses", "model": model, "streaming": true, "timeoutMs": cfg.StreamIdleTimeoutMs,
+					"path": "/v1/responses", "model": model, "streaming": true, "phase": timeoutPhase(firstToken), "timeoutMs": idleMs,
 					"elapsedMs": NowMs() - startTime, "lastCcEvent": orNone(tr.LastCcEvent),
 				})
 				state.IncConsecutiveTimeouts()
@@ -275,6 +282,7 @@ func responsesNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc
 
 	lr := startLineReader(ccResp.Body)
 	defer func() { lr.close(); _ = ccResp.Body.Close() }()
+	sawOutput := false
 	processLine := func(line string) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || trimmed == "[DONE]" || strings.HasPrefix(trimmed, ":") {
@@ -287,10 +295,13 @@ func responsesNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc
 		evType, _ := event["type"].(string)
 		switch evType {
 		case "text-delta":
+			sawOutput = true
 			fullText += strOf(event["text"])
 		case "reasoning-delta":
+			sawOutput = true
 			thinkingText += strOf(event["text"])
 		case "tool-call":
+			sawOutput = true
 			id := strOf(event["toolCallId"])
 			if id == "" {
 				id = "call_" + shortUUID(8)
@@ -306,6 +317,7 @@ func responsesNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc
 			toolCalls = append(toolCalls, translate.ToolCall{ID: id, Name: strOf(event["toolName"]), Args: args})
 		case "finish-step", "finish":
 			sawFinish = true
+			sawOutput = true
 			f := strOf(event["finishReason"])
 			if f == "" {
 				f = "stop"
@@ -326,14 +338,20 @@ func responsesNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc
 		}
 	}
 	for {
-		line, done, err := lr.next(cfg.NonstreamIdleTimeoutMs)
+		// 首字之前用更宽松的首字超时，产出后切回非流式空闲超时。
+		idleMs := cfg.NonstreamIdleTimeoutMs
+		firstToken := !sawOutput
+		if firstToken {
+			idleMs = cfg.FirstTokenTimeoutEff
+		}
+		line, done, err := lr.next(idleMs)
 		if err != nil {
 			if *aborted {
 				return
 			}
 			if errors.Is(err, httpx.ErrIdleTimeout) {
 				logging.Log("warn", "Stream idle timeout", map[string]any{
-					"path": "/v1/responses", "model": model, "streaming": false, "timeoutMs": cfg.NonstreamIdleTimeoutMs,
+					"path": "/v1/responses", "model": model, "streaming": false, "phase": timeoutPhase(firstToken), "timeoutMs": idleMs,
 					"elapsedMs": NowMs() - startTime,
 				})
 				acancel()

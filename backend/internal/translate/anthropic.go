@@ -764,4 +764,7 @@ func (t *AnthropicSseTranslator) Finalize() ([]string, bool) {
 // Finish 把块索引写回 ctx。
 func (t *AnthropicSseTranslator) Finish() { t.ctx.NextBlockIndex = t.nextBlockIndex }
 
+// SawOutput 是否已产出过内容块（文本 / 思考 / 工具调用）——首字超时判断用。
+func (t *AnthropicSseTranslator) SawOutput() bool { return t.nextBlockIndex > 0 || t.blockStarted }
+
 var _ = fmt.Sprint

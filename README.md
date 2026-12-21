@@ -106,7 +106,8 @@ ccp-console/
 | `webSearchTimeoutMs` | `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | |
 | `maxBodyMb` | `CC_MAX_BODY_MB` | `100` | 请求体上限，超限 413 |
 | `maxInflight` | `CC_MAX_INFLIGHT` | `0`（不限） | 超限 503 + Retry-After |
-| `streamIdleMs` / `nonstreamIdleMs` | `CC_STREAM_IDLE_MS` / `CC_NONSTREAM_IDLE_MS` | `30000` / `90000` | 上游空闲超时 |
+| `streamIdleMs` / `nonstreamIdleMs` | `CC_STREAM_IDLE_MS` / `CC_NONSTREAM_IDLE_MS` | `30000` / `90000` | 上游空闲超时（首字产出之后，等待下一段数据的最长时间；超时返回 429 让客户端重试） |
+| `firstTokenTimeoutMs` | `CC_FIRST_TOKEN_TIMEOUT_MS` | `300000` | 首字超时：上游尚未产出任何输出（首字之前）的最长等待时间。推理模型长上下文预填充常超过 30s，此前会被 30s 流空闲超时误杀成 429；首字出现后改用上面的空闲超时 |
 | `upstreamRetryMax` / `upstreamRetryBaseMs` | `CC_UPSTREAM_RETRY_MAX` / `CC_UPSTREAM_RETRY_BASE_MS` | `2` / `400` | 未吐字前重试 |
 | `clientDrainTimeoutMs` | `CC_CLIENT_DRAIN_TIMEOUT_MS` | `0` | 僵死客户端断开 |
 | `maxToolImageMb` | `CC_MAX_TOOL_IMAGE_MB` | `6` | 工具截图预算 |

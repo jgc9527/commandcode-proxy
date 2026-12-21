@@ -108,7 +108,7 @@ func main() {
 		"logLevel":               cfg.LogLevel,
 		"clientDrainTimeout":     msOrDisabled(cfg.ClientDrainTimeoutEff),
 		"keepAliveTimeout":       fmt.Sprintf("%dms (反代侧 keepalive_timeout 必须小于它)", cfg.KeepaliveTimeoutEff),
-		"idleTimeouts":           fmt.Sprintf("stream %dms / nonstream %dms", cfg.StreamIdleTimeoutMs, cfg.NonstreamIdleTimeoutMs),
+		"idleTimeouts":           fmt.Sprintf("first-token %dms / stream %dms / nonstream %dms", cfg.FirstTokenTimeoutEff, cfg.StreamIdleTimeoutMs, cfg.NonstreamIdleTimeoutMs),
 		"maxInflight":            maxInflightLabel(cfg.MaxInflightEff),
 		"upstreamProxy":          upstream.RedactProxyURL(cfg.UpstreamProxy),
 		"upstreamRetry":          retryLabel(cfg.UpstreamRetryMaxEff, cfg.UpstreamRetryBaseMsEff),

@@ -30,7 +30,13 @@ type ChatTranslator struct {
 	InputTokens       int
 	OutputTokens      int
 	CachedInputTokens int
+	// sawOutput 是否已向下游产出过任何内容（文本 / 推理 / 工具调用 / 结束块）。
+	// 用于「首字超时」：首字之前用更宽松的 FirstTokenTimeout，产出后切回 StreamIdleTimeout。
+	sawOutput bool
 }
+
+// SawOutput 是否已产出过内容（首字已出现）。
+func (t *ChatTranslator) SawOutput() bool { return t.sawOutput }
 
 // NewChatTranslator 创建 OpenAI Chat 流式翻译器。
 func NewChatTranslator(model, completionID string, created int64) *ChatTranslator {
@@ -96,6 +102,7 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 		}
 		t.chunkIndex++
 		t.sentRole = true
+		t.sawOutput = true
 		out = append(out, MakeChunk(t.completionID, t.created, t.model, delta, "", nil))
 	case "reasoning-delta":
 		text := strOf(event["text"])
@@ -109,6 +116,7 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 			delta = map[string]any{"reasoning_content": text}
 		}
 		t.chunkIndex++
+		t.sawOutput = true
 		out = append(out, MakeChunk(t.completionID, t.created, t.model, delta, "", nil))
 	case "tool-call":
 		id := strOf(event["toolCallId"])
@@ -134,6 +142,7 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 		}
 		t.chunkIndex++
 		t.toolCallIndex++
+		t.sawOutput = true
 		out = append(out, MakeChunk(t.completionID, t.created, t.model, delta, "", nil))
 	case "finish-step":
 		t.sawFinish = true
@@ -176,6 +185,7 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 			"prompt_tokens_details": map[string]any{"cached_tokens": u.CachedInputTokens},
 		}
 		if OpenAIFinishReasons[fr] {
+			t.sawOutput = true
 			out = append(out, MakeChunk(t.completionID, t.created, t.model, map[string]any{}, fr, openaiUsage))
 		} else {
 			t.unsupportedFinishReason = fr

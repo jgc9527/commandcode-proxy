@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Button, Card, Tabs, message, theme } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
+import { copyToClipboard } from '@/utils/clipboard';
 
 const ENDPOINTS = [
   ['POST', '/v1/chat/completions', 'OpenAI Chat Completions', '流式 / 非流式、工具调用、多模态图片'],
@@ -70,7 +71,7 @@ export default function ConnectPage() {
   const base = `${window.location.protocol}//${window.location.host}`;
   const [msg, ctx] = message.useMessage();
   const [tab, setTab] = useState('curl');
-  const copy = (text: string) => navigator.clipboard?.writeText(text).then(() => msg.success('已复制')).catch(() => {});
+  const copy = (text: string) => { copyToClipboard(text).then((ok) => { if (ok) msg.success('已复制'); else msg.error('复制失败：浏览器禁止访问剪贴板，请手动选中复制'); }); };
   const cur = TABS.find((t) => t.key === tab)!;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>

@@ -59,6 +59,19 @@ async function startFlakyUpstream(script) {
         res.end();
         return;
       }
+      if (action === 'slow-first-token') {
+        // 首字前静默 600ms（超过 200ms 的流空闲超时，但小于 1500ms 的首字超时），然后正常吐完
+        setTimeout(() => {
+          for (const line of OK_LINES) res.write(line + '\n');
+          res.end();
+        }, 600);
+        return;
+      }
+      if (action === 'slow-first-token-then-hang') {
+        // 先吐一帧（首字已产出），随后挂住 → 触发较短的流空闲超时
+        res.write('{"type":"text-delta","text":"slow-recovered"}\n');
+        return;
+      }
       if (action === 'fin-short') {                        // 干净 FIN，但内容不完整
         res.write('{"type":"start"}\n');
         res.end();
@@ -148,7 +161,7 @@ test('已向下游写过字节后闪断 → 绝不重试（否则下游会看到
 });
 
 test('流空闲超时（429 减少上下文信号）不被重试', async () => {
-  const s = await setupRetry(['hang'], { CC_STREAM_IDLE_MS: '300' });
+  const s = await setupRetry(['hang'], { CC_STREAM_IDLE_MS: '300', CC_FIRST_TOKEN_TIMEOUT_MS: '300' });
   try {
     const r = await s.chat(true);
     const text = await r.text();
@@ -328,4 +341,60 @@ test('#55 对照：响应头前闪断 + 客户端一直在线 → 照常重试�
     await waitForLog(s.proxy, /Upstream retry recovered/, 1, 5000);
     assert.doesNotMatch(s.proxy.logs(), /Client disconnected/, '客户端没走，不该有断连日志');
   } finally { await s.close(); }
+});
+
+// ── 首字超时（firstTokenTimeoutMs）：长上下文预填充不再被 30s 流空闲超时误杀 ──
+// 线上现象：推理模型 / 长上下文首字 30s+，旧的 CC_STREAM_IDLE_MS=30000 直接把健康的请求
+// 杀成 429 "Response timeout - request timed out"（且客户端重试重发整段上下文）。
+// 语义：首字之前用 FirstTokenTimeoutEff（默认 300000），产出后切回 StreamIdleTimeout。
+
+test('首字超时：首字前等待超过流空闲超时但未到首字超时 → 不误杀，正常返回 200', async () => {
+  const s = await setupRetry(['slow-first-token'], { CC_STREAM_IDLE_MS: '200', CC_FIRST_TOKEN_TIMEOUT_MS: '1500' });
+  try {
+    const r = await s.chat(true);
+    const text = await r.text();
+    assert.equal(r.status, 200, '首字 600ms 才到，但首字超时 1500ms → 应正常完成');
+    assert.match(text, /recovered/, '延迟到达的首字内容应正常送达');
+    assert.equal(s.mock.state.generateCalls, 1);
+  } finally { await s.close(); }
+});
+
+test('首字超时：首字前超过首字超时 → 429 timeout，且不重试', async () => {
+  const s = await setupRetry(['hang'], { CC_STREAM_IDLE_MS: '200', CC_FIRST_TOKEN_TIMEOUT_MS: '300' });
+  try {
+    const r = await s.chat(true);
+    await r.text();
+    assert.equal(r.status, 429);
+    assert.equal(s.mock.state.generateCalls, 1, '首字超时不能靠重试掩盖');
+    await waitForLog(s.proxy, /Stream idle timeout/);
+    const log = s.proxy.logs();
+    assert.ok(log.includes('"phase":"first-token"'), '日志应标记超时发生在首字之前：' + log.slice(-400));
+    assert.ok(log.includes('"timeoutMs":300'), '日志应记录首字超时值');
+  } finally { await s.close(); }
+});
+
+test('首字超时：产出之后卡住 → 按流空闲超时（更短）终止，并标记 phase=idle', async () => {
+  const s = await setupRetry(['slow-first-token-then-hang'], { CC_STREAM_IDLE_MS: '250', CC_FIRST_TOKEN_TIMEOUT_MS: '3000' });
+  try {
+    const r = await s.chat(true);
+    const text = await r.text();
+    assert.equal(r.status, 200, '已吐字后以 SSE 错误事件收尾');
+    assert.match(text, /slow-recovered/, '已产生的首字内容保留');
+    assert.match(text, /rate_limit_error/, '超时错误事件送达');
+    await waitForLog(s.proxy, /Stream idle timeout/);
+    const log = s.proxy.logs();
+    assert.ok(log.includes('"phase":"idle"'), '首字产出后应按 idle 超时处理：' + log.slice(-400));
+    assert.ok(log.includes('"timeoutMs":250'), '产出后使用 StreamIdleTimeout');
+  } finally { await s.close(); }
+});
+
+test('首字超时：环境变量覆写显示在启动横幅；默认值 300000ms', async () => {
+  const s = await setupRetry(['ok'], { CC_FIRST_TOKEN_TIMEOUT_MS: '1234' });
+  try {
+    assert.ok(s.proxy.logs().includes('first-token 1234ms'), '启动横幅应显示首字超时生效值：' + s.proxy.logs().slice(0, 600));
+  } finally { await s.close(); }
+  const s2 = await setupRetry(['ok']);
+  try {
+    assert.ok(s2.proxy.logs().includes('first-token 300000ms'), '默认首字超时应为 300000ms：' + s2.proxy.logs().slice(0, 600));
+  } finally { await s2.close(); }
 });

@@ -5,6 +5,7 @@ import dayjs, { type Dayjs } from 'dayjs';
 import { api, type RequestRecord } from '@/services/admin';
 import { useAdminEvents } from '@/hooks/useAdminEvents';
 import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtDateTime, fmtDateTimeShort, fmtMs, fmtNum, fmtTime } from '@/components/kit';
+import { copyToClipboard } from '@/utils/clipboard';
 
 const PAGE = 12;
 /** 服务端单次查询上限（/admin/api/requests 的 limit 最大 500）。 */
@@ -96,7 +97,7 @@ export default function RequestsPage() {
   const view = filtered.slice((page - 1) * PAGE, page * PAGE);
   const openDetail = async (r: RequestRecord) => { setDetail(r); try { setDetail(await api.request(r.id)); } catch { /* keep current */ } };
   const copyText = (text: string, label: string) => {
-    navigator.clipboard?.writeText(text).then(() => msg.success(label)).catch(() => {});
+    copyToClipboard(text).then((ok) => { if (ok) msg.success(label); else msg.error('复制失败：浏览器禁止访问剪贴板，请手动选中复制'); });
   };
 
   return (

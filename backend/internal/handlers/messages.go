@@ -228,11 +228,21 @@ func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.Ca
 		}
 		lr := startLineReader(roundResponse.Body)
 		readErr := error(nil)
+		// 首字超时：本轮尚未产出任何内容块时用更宽松的 FirstTokenTimeout（推理模型长上下文
+		// 预填充/首字延迟经常超过 30s），产出后切回 StreamIdleTimeout 检测中途卡死。
+		firstTokenTimeoutMs := 0
+		firstToken := false
 	readLoop:
 		for {
-			line, done, err := lr.next(cfg.StreamIdleTimeoutMs)
+			idleMs := cfg.StreamIdleTimeoutMs
+			firstToken = !tr.SawOutput()
+			if firstToken {
+				idleMs = cfg.FirstTokenTimeoutEff
+			}
+			line, done, err := lr.next(idleMs)
 			if err != nil {
 				readErr = err
+				firstTokenTimeoutMs = idleMs
 				break
 			}
 			if done {
@@ -252,8 +262,8 @@ func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.Ca
 		if readErr != nil && !*aborted {
 			if errors.Is(readErr, httpx.ErrIdleTimeout) {
 				logging.Log("warn", "Stream idle timeout", map[string]any{
-					"path": "/v1/messages", "model": model, "streaming": true,
-					"timeoutMs": cfg.StreamIdleTimeoutMs, "elapsedMs": NowMs() - startTime, "id": messageID,
+					"path": "/v1/messages", "model": model, "streaming": true, "phase": timeoutPhase(firstToken),
+					"timeoutMs": firstTokenTimeoutMs, "elapsedMs": NowMs() - startTime, "id": messageID,
 					"bytesReceived": ctx.BytesReceived, "lastCcEvent": orNone(ctx.LastCcEvent),
 					"inputTokens": ctx.InputTokens, "outputTokens": ctx.OutputTokens, "cachedInputTokens": ctx.CachedInputTokens,
 				})
@@ -496,6 +506,7 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 		fr = "stop"
 		lr := startLineReader(resp.Body)
 		defer func() { lr.close(); _ = resp.Body.Close() }()
+		sawOutput := false
 		processLine := func(line string) {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || trimmed == "[DONE]" {
@@ -508,10 +519,13 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 			evType, _ := event["type"].(string)
 			switch evType {
 			case "text-delta":
+				sawOutput = true
 				text += strOf(event["text"])
 			case "reasoning-delta":
+				sawOutput = true
 				thinking += strOf(event["text"])
 			case "tool-call":
+				sawOutput = true
 				id := strOf(event["toolCallId"])
 				if id == "" {
 					id = "call_" + shortUUID(8)
@@ -527,6 +541,7 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 				toolCalls = append(toolCalls, translate.ToolCall{ID: id, Name: strOf(event["toolName"]), Args: args})
 			case "finish-step", "finish":
 				sawFinish = true
+				sawOutput = true
 				f := strOf(event["finishReason"])
 				if f == "" {
 					f = "stop"
@@ -547,7 +562,12 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 			}
 		}
 		for {
-			line, done, err := lr.next(cfg.NonstreamIdleTimeoutMs)
+			// 首字之前用更宽松的首字超时，产出后切回非流式空闲超时。
+			idleMs := cfg.NonstreamIdleTimeoutMs
+			if !sawOutput {
+				idleMs = cfg.FirstTokenTimeoutEff
+			}
+			line, done, err := lr.next(idleMs)
 			if err != nil {
 				return text, thinking, toolCalls, fr, sawFinish, usage, upErr, err
 			}

@@ -387,11 +387,18 @@ func chatStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccResp
 	}
 
 	for {
-		line, done, err := lr.next(cfg.StreamIdleTimeoutMs)
+		// 首字超时：上游尚未产出任何输出时用更宽松的 FirstTokenTimeout（推理模型长上下文
+		// 预填充/首字延迟经常超过 30s），产出后切回 StreamIdleTimeout 检测中途卡死。
+		idleMs := cfg.StreamIdleTimeoutMs
+		firstToken := !tr.SawOutput()
+		if firstToken {
+			idleMs = cfg.FirstTokenTimeoutEff
+		}
+		line, done, err := lr.next(idleMs)
 		if err != nil {
 			// 空闲超时 or 读错误
 			if errors.Is(err, httpx.ErrIdleTimeout) {
-				chatStreamIdleTimeout(c, model, completionID, startTime, bytesReceived, *lastCcEvent, tr, started, acancel)
+				chatStreamIdleTimeout(c, model, completionID, startTime, bytesReceived, *lastCcEvent, tr, started, acancel, idleMs, firstToken)
 				return "return"
 			}
 			// 读错误：如果尚未发字节且可重试 → rewind
@@ -489,10 +496,10 @@ func chatStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccResp
 	return "break"
 }
 
-func chatStreamIdleTimeout(c *Ctx, model, completionID string, startTime int64, bytesReceived int, lastCcEvent string, tr *translate.ChatTranslator, started bool, acancel context.CancelFunc) {
+func chatStreamIdleTimeout(c *Ctx, model, completionID string, startTime int64, bytesReceived int, lastCcEvent string, tr *translate.ChatTranslator, started bool, acancel context.CancelFunc, timeoutMs int, firstToken bool) {
 	logging.Log("warn", "Stream idle timeout", map[string]any{
-		"path": "/v1/chat/completions", "model": model, "streaming": true,
-		"timeoutMs": config.Get().StreamIdleTimeoutMs, "elapsedMs": NowMs() - startTime,
+		"path": "/v1/chat/completions", "model": model, "streaming": true, "phase": timeoutPhase(firstToken),
+		"timeoutMs": timeoutMs, "elapsedMs": NowMs() - startTime,
 		"id": completionID, "bytesReceived": bytesReceived, "lastCcEvent": orNone(lastCcEvent),
 		"inputTokens": tr.InputTokens, "outputTokens": tr.OutputTokens, "cachedInputTokens": tr.CachedInputTokens,
 	})
@@ -508,6 +515,14 @@ func chatStreamIdleTimeout(c *Ctx, model, completionID string, startTime int64, 
 		return
 	}
 	c.WriteString("data: " + mustJSON(map[string]any{"error": map[string]any{"message": msg, "type": "rate_limit_error"}, "retry_after": 5}) + "\n\n")
+}
+
+// timeoutPhase 区分超时发生在首字之前（first-token）还是产出之后（idle），用于日志与排查。
+func timeoutPhase(firstToken bool) string {
+	if firstToken {
+		return "first-token"
+	}
+	return "idle"
 }
 
 func orNone(s string) string {
@@ -537,6 +552,7 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 	currentLR.Store(lr)
 	defer func() { lr.close(); _ = ccResp.Body.Close() }()
 
+	sawOutput := false
 	processLine := func(line string) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || trimmed == "[DONE]" || strings.HasPrefix(trimmed, ":") {
@@ -550,12 +566,15 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 		switch evType {
 		case "text-delta":
 			*lastCcEvent = evType
+			sawOutput = true
 			fullText += strOf(event["text"])
 		case "reasoning-delta":
 			*lastCcEvent = evType
+			sawOutput = true
 			reasoningContent += strOf(event["text"])
 		case "tool-call":
 			*lastCcEvent = evType
+			sawOutput = true
 			id := strOf(event["toolCallId"])
 			if id == "" {
 				id = "call_" + shortUUID(8)
@@ -572,6 +591,7 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 		case "finish-step", "finish":
 			*lastCcEvent = evType
 			sawFinish = true
+			sawOutput = true
 			fr := strOf(event["finishReason"])
 			if fr == "" {
 				fr = "stop"
@@ -604,12 +624,18 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 	}
 
 	for {
-		line, done, err := lr.next(cfg.NonstreamIdleTimeoutMs)
+		// 首字之前（还没有任何输出事件）用更宽松的首字超时，产出后切回非流式空闲超时。
+		idleMs := cfg.NonstreamIdleTimeoutMs
+		firstToken := !sawOutput
+		if firstToken {
+			idleMs = cfg.FirstTokenTimeoutEff
+		}
+		line, done, err := lr.next(idleMs)
 		if err != nil {
 			if errors.Is(err, httpx.ErrIdleTimeout) {
 				logging.Log("warn", "Stream idle timeout", map[string]any{
-					"path": "/v1/chat/completions", "model": model, "streaming": false,
-					"timeoutMs": cfg.NonstreamIdleTimeoutMs, "elapsedMs": NowMs() - startTime,
+					"path": "/v1/chat/completions", "model": model, "streaming": false, "phase": timeoutPhase(firstToken),
+					"timeoutMs": idleMs, "elapsedMs": NowMs() - startTime,
 					"id": completionID, "bytesReceived": bytesReceived, "lastCcEvent": orNone(*lastCcEvent),
 					"partialLen": len(fullText),
 				})

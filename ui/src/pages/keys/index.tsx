@@ -10,6 +10,7 @@ import {
 } from '@ant-design/icons';
 import { api, type AccessKeyItem, type AccessKeysPayload, type KeyState } from '@/services/admin';
 import { EmptyHint, Mono, fmtAgo, fmtNum } from '@/components/kit';
+import { copyToClipboard } from '@/utils/clipboard';
 
 const PERIOD_LABEL: Record<string, string> = { total: '累计', daily: '每日', monthly: '每月' };
 const NL = String.fromCharCode(10);
@@ -154,7 +155,7 @@ export default function KeysPage() {
   };
 
   const copyText = (text: string, label: string) => {
-    navigator.clipboard?.writeText(text).then(() => msg.success(label)).catch(() => {});
+    copyToClipboard(text).then((ok) => { if (ok) msg.success(label); else msg.error('复制失败：浏览器禁止访问剪贴板，请手动选中复制'); });
   };
 
   const rowMenu = (item: AccessKeyItem): MenuProps['items'] => [
