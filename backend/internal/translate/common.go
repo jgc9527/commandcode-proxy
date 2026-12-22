@@ -46,6 +46,39 @@ func ParseUsage(m map[string]any) *Usage {
 	return u
 }
 
+// MergeUsage 把后到的 next 与已有的 prev 合并，返回 next（缺失时返回 prev）。
+// totalUsage/finish.usage 的 input/output 仍以 next 为准；但部分上游只在
+// finish-step.usage 或 inputTokenDetails 中报缓存字段，不能因为后续汇总缺字段就
+// 把已有命中清零。只有 next 明确携带对应缓存字段（即使值为 0）时才覆盖该字段。
+func MergeUsage(prev, next *Usage) *Usage {
+	if next == nil {
+		return prev
+	}
+	if prev == nil {
+		return next
+	}
+	hasTopCached, hasRead, hasWrite, hasNoCache := false, false, false, false
+	if next.Raw != nil {
+		_, hasTopCached = next.Raw["cachedInputTokens"]
+		if itd, ok := next.Raw["inputTokenDetails"].(map[string]any); ok {
+			_, hasRead = itd["cacheReadTokens"]
+			_, hasWrite = itd["cacheWriteTokens"]
+			_, hasNoCache = itd["noCacheTokens"]
+		}
+	}
+	if !hasTopCached && !hasRead {
+		next.CachedInputTokens = prev.CachedInputTokens
+	}
+	if !hasWrite {
+		next.CacheWriteTokens = prev.CacheWriteTokens
+	}
+	if !hasNoCache {
+		next.NoCacheTokens = prev.NoCacheTokens
+		next.HasNoCache = prev.HasNoCache
+	}
+	return next
+}
+
 func numOf(v any) int {
 	switch t := v.(type) {
 	case float64:

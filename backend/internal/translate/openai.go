@@ -17,13 +17,13 @@ type ChatTranslator struct {
 	completionID string
 	created      int64
 
-	sawFinish              bool
-	chunkIndex             int
-	sentRole               bool
-	finishReason           string
+	sawFinish               bool
+	chunkIndex              int
+	sentRole                bool
+	finishReason            string
 	unsupportedFinishReason string
-	usage                  *Usage
-	toolCallIndex          int
+	usage                   *Usage
+	toolCallIndex           int
 
 	LastCcEvent       string
 	UpstreamError     *apierr.Mapped
@@ -169,7 +169,10 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 		})
 		u := t.usage
 		if tu, ok := event["totalUsage"].(map[string]any); ok {
-			u = ParseUsage(tu)
+			u = MergeUsage(u, ParseUsage(tu))
+		} else if um, ok := event["usage"].(map[string]any); ok {
+			// 有些上游只在 finish.usage 报本轮用量；finish-step 已给值时只合并其明确提供的字段。
+			u = MergeUsage(u, ParseUsage(um))
 		}
 		if u == nil {
 			u = &Usage{}
@@ -179,9 +182,9 @@ func (t *ChatTranslator) ParseLine(line string) []string {
 		t.OutputTokens = u.OutputTokens
 		t.CachedInputTokens = u.CachedInputTokens
 		openaiUsage := map[string]any{
-			"prompt_tokens":     u.InputTokens,
-			"completion_tokens": u.OutputTokens,
-			"total_tokens":      u.InputTokens + u.OutputTokens,
+			"prompt_tokens":         u.InputTokens,
+			"completion_tokens":     u.OutputTokens,
+			"total_tokens":          u.InputTokens + u.OutputTokens,
 			"prompt_tokens_details": map[string]any{"cached_tokens": u.CachedInputTokens},
 		}
 		if OpenAIFinishReasons[fr] {

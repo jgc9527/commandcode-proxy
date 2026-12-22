@@ -72,12 +72,82 @@ func DeriveSessionID(apiKey string, ccBody map[string]any) string {
 		}
 	}
 	sum := h.Sum(nil)
+	return formatSessionUUID(sum)
+}
+
+// formatSessionUUID 把 SHA-1 摘要的前 16 字节格式化为 RFC 4122 形状的 UUID。
+func formatSessionUUID(sum []byte) string {
 	b := make([]byte, 16)
 	copy(b, sum[:16])
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	hexStr := hex.EncodeToString(b)
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexStr[0:8], hexStr[8:12], hexStr[12:16], hexStr[16:20], hexStr[20:32])
+}
+
+// DeriveChatSessionID 为没有显式会话键的 OpenAI Chat 客户端派生稳定的回退会话。
+// 与 DeriveSessionID 不同，它只取第一条非空 system 文本和第一条 user 文本：
+// Chat 客户端常把会随每轮变化的上下文作为后续 system 消息下发，整段哈希会让每轮
+// 都变成新 threadId，破坏上游缓存亲和。这里不替代客户端显式 prompt_cache_key/
+// x-session-id；只是无显式键时的稳定锚点（由 chatSessionFallback 控制启用）。
+func DeriveChatSessionID(apiKey string, ccBody map[string]any) string {
+	h := sha1.New()
+	h.Write([]byte(apiKey))
+	h.Write([]byte{0})
+	params, _ := ccBody["params"].(map[string]any)
+	if params == nil {
+		params = map[string]any{}
+	}
+	model, _ := params["model"].(string)
+	h.Write([]byte(model))
+	h.Write([]byte{0})
+	switch system := params["system"].(type) {
+	case []any:
+		for _, b := range system {
+			bm, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := bm["text"].(string); ok && t != "" {
+				h.Write([]byte(strings.TrimRight(t, "\n")))
+				h.Write([]byte{0})
+				break
+			}
+		}
+	case []map[string]any:
+		for _, bm := range system {
+			if t, ok := bm["text"].(string); ok && t != "" {
+				h.Write([]byte(strings.TrimRight(t, "\n")))
+				h.Write([]byte{0})
+				break
+			}
+		}
+	}
+	if msgs, ok := params["messages"].([]any); ok {
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm == nil {
+				break
+			}
+			if mm["role"] != "user" {
+				continue
+			}
+			if content, ok := mm["content"].([]any); ok {
+				for _, p := range content {
+					pm, _ := p.(map[string]any)
+					if pm == nil || pm["type"] != "text" {
+						continue
+					}
+					if t, ok := pm["text"].(string); ok {
+						h.Write([]byte(t))
+						h.Write([]byte{0})
+					}
+				}
+			}
+			break
+		}
+	}
+	return formatSessionUUID(h.Sum(nil))
 }
 
 // GetSessionID 优先从客户端传来的 session 类 header 获取；否则按内容派生。
@@ -343,9 +413,9 @@ func BuildCcRequest(openaiReq map[string]any) map[string]any {
 	} else if cfg.EmptySystemPlaceholder {
 		params["system"] = []any{map[string]any{"type": "text", "text": " "}}
 	}
-	// 缓存断点兜底：客户端没在任何块上打 cache_control 时，若有 prompt_cache_key 则补一个
-	// 前缀断点。优先落在 system 最后一块（包括无 system 时的占位块）—— 缓存按前缀计算；
-	// 若上游/配置完全不带 system 块，则落到首条 user 文本块，至少让会话有可缓存前缀。
+	// 缓存断点兜底：客户端没在任何块上打 cache_control 且带 prompt_cache_key 时，
+	// 给稳定前缀补断点。OpenAI Chat 由 handler 无条件调用 EnsureCacheBreakpoint，
+	// 因此普通 Chat 客户端即使不传 prompt_cache_key 也会获得同样的兜底。
 	if promptCacheKey, ok := openaiReq["prompt_cache_key"].(string); ok && promptCacheKey != "" {
 		EnsureCacheBreakpoint(body)
 	}
@@ -460,7 +530,12 @@ func hasCacheMarker(ccMessages []any, system any) bool {
 	return false
 }
 
-// EnsureCacheBreakpoint 在 wire 请求还没有任何缓存断点时补一个前缀缓存断点。
+// maxStableSystemCacheBreakpoints 对齐官方 CLI 的 toWireSystem：正常主对话给
+// 前两段稳定 system 各打一个 ephemeral 断点。不能把断点打在最后一个 system 块：
+// 第三方 Chat 客户端常把每轮变化的上下文放在后面的 system 消息里。
+const maxStableSystemCacheBreakpoints = 2
+
+// EnsureCacheBreakpoint 在 wire 请求还没有任何缓存断点时补稳定前缀缓存断点。
 // 返回是否新增了断点。
 func EnsureCacheBreakpoint(ccBody map[string]any) bool {
 	params, _ := ccBody["params"].(map[string]any)
@@ -474,22 +549,44 @@ func EnsureCacheBreakpoint(ccBody map[string]any) bool {
 	return addCacheBreakpoint(params, ccMessages)
 }
 
-// addCacheBreakpoint 给 wire 请求补一个前缀缓存断点：优先 system 最后一块（含无 system 时的占位块），
-// 否则落到首条 user 文本块（若客户端/配置完全不发 system 块）。
+// addCacheBreakpoint 优先给 params.system 最前面的至多两个非空文本块各补一个断点
+// （包括无 system 时的空格占位块）。没有任何可用的 system 块时，才落到首条 user 文本块。
+// 客户端已有任意断点时 EnsureCacheBreakpoint 会直接返回，不改变客户端选择的位置。
 func addCacheBreakpoint(params map[string]any, ccMessages []any) bool {
+	marked := 0
+	mark := func(bm map[string]any) {
+		if bm == nil || marked >= maxStableSystemCacheBreakpoints {
+			return
+		}
+		if _, exists := bm["cache_control"]; exists {
+			return
+		}
+		if t, _ := bm["text"].(string); t == "" {
+			return
+		}
+		bm["cache_control"] = map[string]any{"type": "ephemeral"}
+		marked++
+	}
 	switch sys := params["system"].(type) {
 	case []map[string]any:
-		if len(sys) > 0 {
-			sys[len(sys)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
-			return true
+		for _, bm := range sys {
+			if marked >= maxStableSystemCacheBreakpoints {
+				break
+			}
+			mark(bm)
 		}
 	case []any:
-		if len(sys) > 0 {
-			if bm, ok := sys[len(sys)-1].(map[string]any); ok {
-				bm["cache_control"] = map[string]any{"type": "ephemeral"}
-				return true
+		for _, x := range sys {
+			if marked >= maxStableSystemCacheBreakpoints {
+				break
+			}
+			if bm, ok := x.(map[string]any); ok {
+				mark(bm)
 			}
 		}
+	}
+	if marked > 0 {
+		return true
 	}
 	for _, msg := range ccMessages {
 		mm, _ := msg.(map[string]any)

@@ -102,6 +102,7 @@ ccp-console/
 | `zdr` | `CMD_ZDR` | `false` | 请求 ZDR-only 路由 |
 | `cliMode` / `cliSessionMode` | `CC_CLI_MODE` / `CC_CLI_SESSION_MODE` | `agent` / `interactive` | 信封 / lifecycle 的 mode |
 | `emptySystemPlaceholder` | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | 无 system 时发空格占位 |
+| `chatSessionFallback` | `CC_CHAT_STABLE_SESSION_FALLBACK` | `true` | `/v1/chat/completions` 无显式会话键时，只用首条稳定 system 与首条 user 派生回退 session；设为 `false` 回滚旧的整段 system 哈希 |
 | `webSearch` | `CC_WEB_SEARCH` | `false` | 代执行 Anthropic `web_search_20250305` |
 | `webSearchTimeoutMs` | `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | |
 | `maxBodyMb` | `CC_MAX_BODY_MB` | `100` | 请求体上限，超限 413 |
@@ -189,9 +190,9 @@ ccp-console/
 
 ### 缓存命中与信息传递
 
-- **Session**：优先级 `x-session-id` → `x-claude-code-session-id` → `session_id` → `prompt_cache_key`（`/v1/messages` 的 `metadata.user_id` 也作为候选）→ 按 `apiKey + model + system + 首条 user 文本` 派生的 UUID；合法 UUID 同时写入信封 `threadId`，非 UUID 省略该键，信封键序固定为 CLI 顺序（原始字节跨请求稳定）。
-- **缓存断点**：客户端在 system / 消息 / tool_result 块上的 `cache_control` 原样下发（Anthropic `tool_result.cache_control` 落到 wire `tool-result`）。客户端没有任何断点时自动补前缀断点：有 system 落在末块（含无 system 时的空格占位块；占位关闭时落到首条 user 文本块），`/v1/messages` 以最终 session 作为兜底触发。
-- **用量解析**：`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens` / `noCacheTokens` 与顶层 `cachedInputTokens` 兼容；`/v1/chat/completions` 非流式与 `/v1/responses` 流式在 `finish-step` 只有 `usage` 时也会计入（`finish.totalUsage` 优先）。
+- **Session**：优先级 `x-session-id` → `x-claude-code-session-id` → `session_id` → `prompt_cache_key`（`/v1/messages` 的 `metadata.user_id` 也作为候选）→ 回退派生 UUID。`/v1/messages` 与 `/v1/responses` 仍用 `DeriveSessionID`（`apiKey + model + 完整 system + 首条 user`）；`/v1/chat/completions` 默认改用 `DeriveChatSessionID`：只哈希 `apiKey + model + 首条非空 system（归一化 CLI 末尾换行）+ 首条 user`，后续追加轮次或动态 system 变化不会改 session（`chatSessionFallback:false` 或 `CC_CHAT_STABLE_SESSION_FALLBACK=false` 可回滚）。同一模板+同一开场白的独立 Chat 对话会共享回退 session；要精确区分请传稳定 `prompt_cache_key` / `x-session-id`。合法 UUID 同时写入信封 `threadId`，非 UUID 省略该键，信封键序固定为 CLI 顺序（原始字节跨请求稳定）。
+- **缓存断点**：客户端在 system / 消息 / tool_result 块上的 `cache_control` 原样下发（Anthropic `tool_result.cache_control` 落到 wire `tool-result`）；只要已有任意客户端断点就不再补。无客户端断点时对齐官方 CLI `toWireSystem`：给 `params.system` 最前面的至多两个非空文本块各补一个 `cache_control:{type:"ephemeral"}`（含无 system 时的空格占位块；不再打最后一个动态 system 块）；没有可用 system 块时落到首条 user 文本块。`/v1/chat/completions` 无条件执行兜底，普通 OpenAI 客户端不传 `prompt_cache_key` 也会获得断点；`/v1/messages` 以最终 session 触发，`/v1/responses` 带 `prompt_cache_key` 时由 `BuildCcRequest` 触发。
+- **用量解析**：`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens` / `noCacheTokens` 与顶层 `cachedInputTokens` 兼容；`/v1/chat/completions` 流式与非流式在 `finish-step` 只有 `usage` 时也会计入。Chat 路径通过 `MergeUsage` 合并 `finish-step.usage` 与后续 `finish.totalUsage` / `finish.usage`：input/output 以最终汇总为准，但汇总未携带的缓存字段保留先前值；只有后续事件明确给出缓存字段（包括显式的 `0`）才覆盖，避免把已报告的命中误清零。`/v1/responses` 流式在 `finish-step` 只有 `usage` 时也会计入。
 
 ## 请求记录 · SQLite 持久化、大小限制与按时间筛选
 

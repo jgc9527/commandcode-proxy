@@ -20,8 +20,11 @@ test('#17 chat：无 system prompt 时 params.system 为占位块而非空/缺�
   try {
     const { params } = await wire(s, '/v1/chat/completions',
       { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] });
-    assert.deepEqual(params.system, [{ type: 'text', text: ' ' }],
+    assert.equal(params.system.length, 1);
+    assert.equal(params.system[0].type, 'text');
+    assert.equal(params.system[0].text, ' ',
       '缺省会触发上游注入默认提示词（#17），占位必须是单个空格文本块');
+    // cache_control 是正常的前缀缓存断点，不属于占位文本本身。
   } finally { await s.close(); }
 });
 
@@ -144,5 +147,79 @@ test('流式 responses：只有 finish-step usage 时 response.completed 仍带 
     assert.equal(j.response.usage.input_tokens, 1000);
     assert.equal(j.response.usage.input_tokens_details.cached_tokens, 800);
     assert.equal(j.response.usage.output_tokens, 10);
+  } finally { await s.close(); }
+});
+
+// 流式 Chat：finish.totalUsage 可能只带 input/output，缺缓存字段时不能覆盖 finish-step 已报告的命中。
+test('流式 chat：finish.totalUsage 缺缓存字段时保留 finish-step 的缓存命中', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1000,"outputTokens":10}}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    assert.equal(r.status, 200);
+    const text = await r.text();
+    const line = text.split('\n').find(l => l.startsWith('data: ') && l.includes('"usage"'));
+    assert.ok(line, '最终 chunk 应带 usage');
+    const usage = JSON.parse(line.slice(6)).usage;
+    assert.equal(usage.prompt_tokens, 1000);
+    assert.equal(usage.prompt_tokens_details.cached_tokens, 800, '汇总缺缓存字段时必须保留 finish-step 的 800');
+  } finally { await s.close(); }
+});
+
+// 流式 Chat：部分上游只在 finish.usage 给本轮用量，没有 finish-step.usage 或 totalUsage。
+test('流式 chat：finish 只有 usage（无 totalUsage）时也读取缓存命中', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":768}}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    const text = await r.text();
+    assert.ok(text.includes('"cached_tokens":768'), 'finish.usage 的缓存命中不能被忽略');
+  } finally { await s.close(); }
+});
+
+// totalUsage 明确给出缓存值为 0 表示真实未命中，必须允许它覆盖先前值（不能把 0 当缺字段）。
+test('流式 chat：totalUsage 明确 cachedInputTokens=0 时仍覆盖为未命中', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":0}}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    const text = await r.text();
+    assert.ok(text.includes('"cached_tokens":0'), '显式 0 是权威最终值，不能被误当成缺失字段');
+  } finally { await s.close(); }
+});
+
+// 非流式 Chat 同样不能把 finish.totalUsage 缺缓存字段解释成缓存清零。
+test('非流式 chat：totalUsage 缺缓存字段时保留 finish-step 的缓存命中', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1000,"outputTokens":10}}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.usage.prompt_tokens_details.cached_tokens, 800);
+    assert.equal(j.usage.prompt_tokens, 1000);
   } finally { await s.close(); }
 });

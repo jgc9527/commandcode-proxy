@@ -23,7 +23,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.6.3"
+const AppVersion = "2.6.4"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -50,6 +50,7 @@ type Config struct {
 	CliMode                  string            `json:"cliMode"`
 	CliSessionMode           string            `json:"cliSessionMode"`
 	EmptySystemPlaceholder   bool              `json:"emptySystemPlaceholder"`
+	ChatSessionFallback      bool              `json:"chatSessionFallback"`
 	WebSearch                bool              `json:"webSearch"`
 	UseProviderModels        bool              `json:"useProviderModels"`
 	ModelRefreshIntervalMs   int               `json:"modelRefreshIntervalMs"`
@@ -102,7 +103,7 @@ type Config struct {
 var defaultKeys = []string{
 	"port", "host", "apiBase", "projectSlug", "apiKey", "logFile", "logLevel", "zdr",
 	"upstreamProxy", "fingerprintSalt", "deviceProjectDir", "cliMode", "cliSessionMode",
-	"emptySystemPlaceholder", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
+	"emptySystemPlaceholder", "chatSessionFallback", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
 	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides", "requireAccessKey",
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "firstTokenTimeoutMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
@@ -148,6 +149,7 @@ var envMap = map[string]envSpec{
 	"cliMode":                  {"CC_CLI_MODE", func(v string) (any, bool) { return v, true }},
 	"cliSessionMode":           {"CC_CLI_SESSION_MODE", func(v string) (any, bool) { return v, true }},
 	"emptySystemPlaceholder":   {"CC_EMPTY_SYSTEM_PLACEHOLDER", func(v string) (any, bool) { return v != "false", true }},
+	"chatSessionFallback":      {"CC_CHAT_STABLE_SESSION_FALLBACK", func(v string) (any, bool) { return v != "false", true }},
 	"upstreamProxy":            {"CC_UPSTREAM_PROXY", func(v string) (any, bool) { return v, true }},
 	"webSearch":                {"CC_WEB_SEARCH", func(v string) (any, bool) { return v == "1", true }},
 	"webSearchTimeoutMs":       {"CC_WEB_SEARCH_TIMEOUT_MS", parseEnvInt},
@@ -222,6 +224,7 @@ func defaultConfig() *Config {
 		CliMode:                  "agent",
 		CliSessionMode:           "interactive",
 		EmptySystemPlaceholder:   true,
+		ChatSessionFallback:      true,
 		UseProviderModels:        true,
 		ModelRefreshIntervalMs:   5 * 60 * 1000,
 		ModelPlanFilter:          false,
@@ -378,6 +381,11 @@ func setField(cfg *Config, key string, v any) bool {
 	case "emptySystemPlaceholder":
 		if b, ok := toBool(v); ok {
 			cfg.EmptySystemPlaceholder = b
+			return true
+		}
+	case "chatSessionFallback":
+		if b, ok := toBool(v); ok {
+			cfg.ChatSessionFallback = b
 			return true
 		}
 	case "webSearch":
@@ -555,6 +563,8 @@ func fieldValue(cfg *Config, key string) any {
 		return cfg.CliSessionMode
 	case "emptySystemPlaceholder":
 		return cfg.EmptySystemPlaceholder
+	case "chatSessionFallback":
+		return cfg.ChatSessionFallback
 	case "webSearch":
 		return cfg.WebSearch
 	case "useProviderModels":
@@ -840,6 +850,7 @@ var fieldRules = map[string]fieldRule{
 	"cliMode":                  {kind: "enum", values: []string{"agent", "learning", "custom-agent", "custom-agent-create", "title-gen", "tool-desc", "compact", "vision"}},
 	"cliSessionMode":           {kind: "enum", values: []string{"interactive", "non-interactive"}},
 	"emptySystemPlaceholder":   {kind: "bool"},
+	"chatSessionFallback":      {kind: "bool"},
 	"webSearch":                {kind: "bool"},
 	"useProviderModels":        {kind: "bool"},
 	"modelRefreshIntervalMs":   {kind: "int", min: 0, hasMin: true},

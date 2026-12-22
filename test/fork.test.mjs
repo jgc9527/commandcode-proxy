@@ -154,6 +154,69 @@ test('fork: 非 UUID prompt_cache_key 的 wire 原始字节跨请求稳定', asy
   } finally { await s.close(); }
 });
 
+test('fork: chat 无显式会话键时按稳定锚点派生，动态后续 system 不换 session', async () => {
+  const s = await setup();
+  try {
+    const post = async (messages) => {
+      const r = await s.proxy.post('/v1/chat/completions', { model: 'm', stream: true, messages }, AUTH);
+      await r.text();
+      return s.mock.lastGenerate();
+    };
+    const first = await post([
+      { role: 'system', content: 'fixed base' },
+      { role: 'user', content: 'hello' },
+    ]);
+    const extended = await post([
+      { role: 'system', content: 'fixed base' },
+      { role: 'user', content: 'hello' },
+      { role: 'system', content: 'dynamic context A' },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'continue' },
+    ]);
+    const otherDynamic = await post([
+      { role: 'system', content: 'fixed base' },
+      { role: 'user', content: 'hello' },
+      { role: 'system', content: 'dynamic context B is different' },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'continue' },
+    ]);
+    assert.match(first.headers['x-session-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    assert.equal(extended.headers['x-session-id'], first.headers['x-session-id'],
+      '追加对话和动态 system 后，回退 session 必须保持不变（首条 system 的 CLI 分隔换行也应归一化）');
+    assert.equal(extended.body.threadId, first.body.threadId, 'threadId 与 x-session-id 必须同步保持稳定');
+    assert.equal(otherDynamic.headers['x-session-id'], first.headers['x-session-id'],
+      '后续动态 system 内容变化不得改变稳定锚点派生的 session');
+    const otherTopic = await post([
+      { role: 'system', content: 'fixed base' },
+      { role: 'user', content: 'different topic' },
+    ]);
+    assert.notEqual(otherTopic.headers['x-session-id'], first.headers['x-session-id'],
+      '首条 user 不同仍是不同会话，避免无关请求共享 session');
+    const otherSystem = await post([
+      { role: 'system', content: 'different base' },
+      { role: 'user', content: 'hello' },
+    ]);
+    assert.notEqual(otherSystem.headers['x-session-id'], first.headers['x-session-id'],
+      '首条 system 不同仍是不同会话');
+  } finally { await s.close(); }
+});
+
+test('fork: chatStableSessionFallback=false 可回滚旧的整段内容哈希回退', async () => {
+  const s = await setup({ env: { CC_CHAT_STABLE_SESSION_FALLBACK: 'false' } });
+  try {
+    const post = async (messages) => {
+      const r = await s.proxy.post('/v1/chat/completions', { model: 'm', stream: true, messages }, AUTH);
+      await r.text();
+      return s.mock.lastGenerate();
+    };
+    const a = await post([{ role: 'system', content: 'fixed base' }, { role: 'user', content: 'hello' }]);
+    const b = await post([{ role: 'system', content: 'fixed base' }, { role: 'user', content: 'hello' },
+      { role: 'system', content: 'dynamic context' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'continue' }]);
+    assert.notEqual(b.headers['x-session-id'], a.headers['x-session-id'],
+      '关闭开关时应保持 v2.6.1 的旧派生行为，便于线上灰度回滚');
+  } finally { await s.close(); }
+});
+
 // ── issue #18：上游 HTTP(S) 代理（零依赖 CONNECT 隧道）──
 // Bun 的 node:http 基于 fetch 实现：CONNECT 方法发起即报 "fetch() URL is invalid"，
 // 且 http.request 的 createConnection 会被忽略（自建连接直连），隧道无法落地。

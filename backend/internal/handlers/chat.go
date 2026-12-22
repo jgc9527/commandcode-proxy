@@ -144,6 +144,15 @@ func HandleChat(c *Ctx) {
 	created := util.NowUnix()
 	ccBody := envelope.BuildCcRequest(openaiReq)
 	promptCacheKey, _ := openaiReq["prompt_cache_key"].(string)
+	// 普通 OpenAI Chat 客户端通常没有 prompt_cache_key；为它们使用只含稳定锚点的
+	// 回退 session，避免后续动态 system 每轮把派生 threadId 改掉。显式 header/
+	// prompt_cache_key 仍由 GetSessionID 优先采用。
+	if cfg.ChatSessionFallback && len(promptCacheKey) < 8 {
+		promptCacheKey = envelope.DeriveChatSessionID(apiKey, ccBody)
+	}
+	// 不再以客户端是否传 prompt_cache_key 为前提：无论是否带 key，没有客户端
+	// 断点时都给稳定前缀补 cache_control（已有客户端标记则保持原样）。
+	envelope.EnsureCacheBreakpoint(ccBody)
 	openaiReq = nil
 
 	headers := httpx.HeaderMap(c.R.Header)
@@ -598,10 +607,12 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 			}
 			finishReason = translate.MapFinishReason(fr)
 			if tu, ok := event["totalUsage"].(map[string]any); ok {
-				usage = translate.ParseUsage(tu)
+				// totalUsage 是最终汇总，但部分上游事件会省略缓存字段；只合并它明确提供的
+				// 字段，避免把 finish-step.usage 已报告的缓存命中覆盖成 0。
+				usage = translate.MergeUsage(usage, translate.ParseUsage(tu))
 			} else if u, ok := event["usage"].(map[string]any); ok {
 				// 与流式 ChatTranslator 一致：上游只在 finish-step 带 usage 时也要计入。
-				usage = translate.ParseUsage(u)
+				usage = translate.MergeUsage(usage, translate.ParseUsage(u))
 			}
 		case "error":
 			*lastCcEvent = evType

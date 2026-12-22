@@ -21,21 +21,21 @@ async function wireMessages(proxy, mock, path, body, headers = AUTH) {
 //                               ...(e.cache ? { cache_control: { type: 'ephemeral' } } : {}) })); }
 // 早先「数组会被上游拒绝」的判断源自一次误诊（真因是 content 为字符串时整条 user 消息
 // 丢失，见 convertAnthropicToOpenAI 的注释），已更正。
-test('chat：system 提升到 params.system，形态为 CLI 的块数组', async () => {
+test('chat：system 提升到 params.system，形态为 CLI 的块数组并自动补稳定前缀断点', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
       model: 'deepseek/deepseek-v4-flash', stream: true,
       messages: [{ role: 'system', content: 'you are terse' }, { role: 'user', content: 'hi' }],
     });
-    assert.deepEqual(params.system, [{ type: 'text', text: 'you are terse' }],
-      '单个 system 段应序列化为一个文本块（末块不加 \\n）');
+    assert.deepEqual(params.system, [{ type: 'text', text: 'you are terse', cache_control: { type: 'ephemeral' } }],
+      '单个 system 段应序列化为一个文本块（末块不加 \\n）；普通 Chat 无 prompt_cache_key 也应有缓存断点');
     assert.equal(params.messages.length, 1, 'system 不应留在 messages 里');
     assert.equal(params.messages[0].role, 'user');
   } finally { await s.close(); }
 });
 
-test('chat：多个 system 段时非末块补 \\n（对齐 toWireSystem）', async () => {
+test('chat：多个 system 段时非末块补 \\n，只给前两块稳定前缀补断点', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -43,13 +43,15 @@ test('chat：多个 system 段时非末块补 \\n（对齐 toWireSystem）', asy
       messages: [
         { role: 'system', content: 'first' },
         { role: 'system', content: 'second' },
+        { role: 'system', content: 'dynamic tail' },
         { role: 'user', content: 'hi' },
       ],
     });
     assert.deepEqual(params.system, [
-      { type: 'text', text: 'first\n' },
-      { type: 'text', text: 'second' },
-    ]);
+      { type: 'text', text: 'first\n', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'second\n', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'dynamic tail' },
+    ], '对齐 CLI：前两段打点，后续动态 system 尾部不打点');
   } finally { await s.close(); }
 });
 
@@ -364,14 +366,14 @@ test('chat：关闭空格占位后，prompt_cache_key 的断点落到首条 user
   } finally { await s.close(); }
 });
 
-test('chat：无 prompt_cache_key 且无 system 时，占位块不带断点（不改变原有 wire）', async () => {
+test('chat：无 prompt_cache_key 且无 system 时，占位块也自动带断点', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
       model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }],
     });
-    assert.deepEqual(params.system, [{ type: 'text', text: ' ' }],
-      '没有 prompt_cache_key 时不应主动补断点');
+    assert.deepEqual(params.system, [{ type: 'text', text: ' ', cache_control: { type: 'ephemeral' } }],
+      '普通 OpenAI Chat 客户端不传 prompt_cache_key 时也必须能建立前缀缓存');
   } finally { await s.close(); }
 });
 
@@ -431,5 +433,4 @@ test('responses：prompt_cache_key 且无 instructions 时，断点落在空格�
       'responses 无 instructions 时也应通过占位块建立前缀断点');
   } finally { await s.close(); }
 });
-
 
