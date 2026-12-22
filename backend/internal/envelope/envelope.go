@@ -24,13 +24,23 @@ func DeriveSessionID(apiKey string, ccBody map[string]any) string {
 	model, _ := params["model"].(string)
 	h.Write([]byte(model))
 	h.Write([]byte{0})
-	if system, ok := params["system"].([]any); ok {
+	// params.system 可能是 []any（占位块）或 []map[string]any（BuildCcRequest 的 systemBlocks），
+	// 两种形态都要参与派生 —— 只断言 []any 会让 system 永远漏出哈希，不同 system 的会话撞同一 session。
+	switch system := params["system"].(type) {
+	case []any:
 		for _, b := range system {
 			if bm, ok := b.(map[string]any); ok {
 				if t, ok := bm["text"].(string); ok {
 					h.Write([]byte(t))
 					h.Write([]byte{0})
 				}
+			}
+		}
+	case []map[string]any:
+		for _, bm := range system {
+			if t, ok := bm["text"].(string); ok {
+				h.Write([]byte(t))
+				h.Write([]byte{0})
 			}
 		}
 	}
@@ -277,46 +287,21 @@ func BuildCcRequest(openaiReq map[string]any) map[string]any {
 			if toolName == "" {
 				toolName = strOf(m["name"])
 			}
+			toolResult := map[string]any{
+				"type": "tool-result", "toolCallId": toolCallID, "toolName": toolName,
+				"output": map[string]any{"type": "text", "value": util.ToWireToolOutputValue(m["content"])},
+			}
+			// 保留 Anthropic tool_result 上的缓存断点（ConvertAnthropicToOpenAI 转存到 tool 消息）。
+			if cc, ok := m["cache_control"]; ok && cc != nil {
+				toolResult["cache_control"] = cc
+			}
 			ccMessages = append(ccMessages, map[string]any{
-				"role": "tool",
-				"content": []any{map[string]any{
-					"type": "tool-result", "toolCallId": toolCallID, "toolName": toolName,
-					"output": map[string]any{"type": "text", "value": util.ToWireToolOutputValue(m["content"])},
-				}},
+				"role":    "tool",
+				"content": []any{toolResult},
 			})
 		default:
 			ccMessages = append(ccMessages, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": strOf(m["content"])}}})
 		}
-	}
-
-	// 缓存断点
-	hasCacheMarker := false
-	for _, b := range systemBlocks {
-		if _, ok := b["cache_control"]; ok {
-			hasCacheMarker = true
-			break
-		}
-	}
-	if !hasCacheMarker {
-		for _, msg := range ccMessages {
-			mm, _ := msg.(map[string]any)
-			if content, ok := mm["content"].([]any); ok {
-				for _, p := range content {
-					if pm, ok := p.(map[string]any); ok {
-						if _, ok := pm["cache_control"]; ok {
-							hasCacheMarker = true
-							break
-						}
-					}
-				}
-			}
-			if hasCacheMarker {
-				break
-			}
-		}
-	}
-	if promptCacheKey, ok := openaiReq["prompt_cache_key"].(string); ok && promptCacheKey != "" && !hasCacheMarker && len(systemBlocks) > 0 {
-		systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 
 	maxTokens := 64000
@@ -357,6 +342,12 @@ func BuildCcRequest(openaiReq map[string]any) map[string]any {
 		params["system"] = systemBlocks
 	} else if cfg.EmptySystemPlaceholder {
 		params["system"] = []any{map[string]any{"type": "text", "text": " "}}
+	}
+	// 缓存断点兜底：客户端没在任何块上打 cache_control 时，若有 prompt_cache_key 则补一个
+	// 前缀断点。优先落在 system 最后一块（包括无 system 时的占位块）—— 缓存按前缀计算；
+	// 若上游/配置完全不带 system 块，则落到首条 user 文本块，至少让会话有可缓存前缀。
+	if promptCacheKey, ok := openaiReq["prompt_cache_key"].(string); ok && promptCacheKey != "" {
+		EnsureCacheBreakpoint(body)
 	}
 	if v, ok := openaiReq["temperature"]; ok && v != nil {
 		params["temperature"] = v
@@ -428,6 +419,93 @@ func orDefault(s, d string) string {
 		return d
 	}
 	return s
+}
+
+// hasCacheMarker 检查 wire 请求里是否已经存在客户端断点（system 块、消息内容块，或 tool 消息上转存的 cache_control）。
+func hasCacheMarker(ccMessages []any, system any) bool {
+	switch sys := system.(type) {
+	case []map[string]any:
+		for _, b := range sys {
+			if _, ok := b["cache_control"]; ok {
+				return true
+			}
+		}
+	case []any:
+		for _, b := range sys {
+			if bm, ok := b.(map[string]any); ok {
+				if _, ok := bm["cache_control"]; ok {
+					return true
+				}
+			}
+		}
+	}
+	for _, msg := range ccMessages {
+		mm, _ := msg.(map[string]any)
+		if mm == nil {
+			continue
+		}
+		if _, ok := mm["cache_control"]; ok {
+			return true
+		}
+		if content, ok := mm["content"].([]any); ok {
+			for _, p := range content {
+				if pm, ok := p.(map[string]any); ok {
+					if _, ok := pm["cache_control"]; ok {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// EnsureCacheBreakpoint 在 wire 请求还没有任何缓存断点时补一个前缀缓存断点。
+// 返回是否新增了断点。
+func EnsureCacheBreakpoint(ccBody map[string]any) bool {
+	params, _ := ccBody["params"].(map[string]any)
+	if params == nil {
+		return false
+	}
+	ccMessages, _ := params["messages"].([]any)
+	if hasCacheMarker(ccMessages, params["system"]) {
+		return false
+	}
+	return addCacheBreakpoint(params, ccMessages)
+}
+
+// addCacheBreakpoint 给 wire 请求补一个前缀缓存断点：优先 system 最后一块（含无 system 时的占位块），
+// 否则落到首条 user 文本块（若客户端/配置完全不发 system 块）。
+func addCacheBreakpoint(params map[string]any, ccMessages []any) bool {
+	switch sys := params["system"].(type) {
+	case []map[string]any:
+		if len(sys) > 0 {
+			sys[len(sys)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
+			return true
+		}
+	case []any:
+		if len(sys) > 0 {
+			if bm, ok := sys[len(sys)-1].(map[string]any); ok {
+				bm["cache_control"] = map[string]any{"type": "ephemeral"}
+				return true
+			}
+		}
+	}
+	for _, msg := range ccMessages {
+		mm, _ := msg.(map[string]any)
+		if mm == nil || mm["role"] != "user" {
+			continue
+		}
+		if content, ok := mm["content"].([]any); ok {
+			for _, p := range content {
+				if pm, ok := p.(map[string]any); ok && pm["type"] == "text" {
+					pm["cache_control"] = map[string]any{"type": "ephemeral"}
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func toInt(v any) (int, bool) {

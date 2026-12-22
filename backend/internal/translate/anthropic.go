@@ -269,6 +269,11 @@ func ConvertAnthropicToOpenAI(anthropicReq map[string]any) AnthropicToOpenAI {
 				if name := toolNameFromID[toolUseID]; name != "" {
 					toolMsg["name"] = name
 				}
+				// Anthropic 客户端常把缓存断点打在 tool_result 块上；带到 OpenAI tool 消息上，
+				// BuildCcRequest 会原样落到 tool-result part（否则断点丢失，前缀缓存无法建立）。
+				if cc, ok := tr["cache_control"]; ok && cc != nil {
+					toolMsg["cache_control"] = cc
+				}
 				openaiMessages = append(openaiMessages, toolMsg)
 			}
 			if len(parts) > 0 || textContent != "" {

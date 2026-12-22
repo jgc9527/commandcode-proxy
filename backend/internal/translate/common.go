@@ -28,6 +28,13 @@ func ParseUsage(m map[string]any) *Usage {
 	u.OutputTokens = numOf(m["outputTokens"])
 	u.CachedInputTokens = numOf(m["cachedInputTokens"])
 	if itd, ok := m["inputTokenDetails"].(map[string]any); ok {
+		// 官方 CLI 只读 inputTokenDetails.cacheReadTokens；顶层 cachedInputTokens 缺失（或为 0）
+		// 时回落该字段，否则缓存命中会全部统计成 0。
+		if u.CachedInputTokens == 0 {
+			if v, ok := itd["cacheReadTokens"]; ok {
+				u.CachedInputTokens = numOf(v)
+			}
+		}
 		if v, ok := itd["cacheWriteTokens"]; ok {
 			u.CacheWriteTokens = numOf(v)
 		}

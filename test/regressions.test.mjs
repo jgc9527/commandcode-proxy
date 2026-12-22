@@ -68,3 +68,81 @@ test('#25 messages：Anthropic usage 的 input_tokens 不含缓存部分', async
     assert.equal(usage.cache_read_input_tokens, 800);
   } finally { await s.close(); }
 });
+
+// 官方 CLI 只读 inputTokenDetails.cacheReadTokens；上游只回这个字段（无顶层 cachedInputTokens）时，
+// 缓存读取仍必须被统计并透出，否则 UI 的缓存命中率与下游 usage 全部归零。
+test('缓存统计：usage 仅含 inputTokenDetails.cacheReadTokens 时仍计入缓存读取', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"inputTokenDetails":{"cacheReadTokens":800,"cacheWriteTokens":0,"noCacheTokens":200}}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1000,"outputTokens":10,"inputTokenDetails":{"cacheReadTokens":800,"cacheWriteTokens":0,"noCacheTokens":200}}}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/messages',
+      { model: 'm', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      { 'x-api-key': 'user_test' });
+    const text = await r.text();
+    const deltas = text.split('\n\n')
+      .map(block => {
+        const ev = /^event: (\S+)/m.exec(block)?.[1];
+        const data = /^data: (.*)$/m.exec(block)?.[1];
+        if (ev !== 'message_delta' || !data) return null;
+        try { return JSON.parse(data); } catch { return null; }
+      })
+      .filter(Boolean);
+    const usage = deltas.find(d => d.usage)?.usage;
+    assert.ok(usage, 'message_delta 应携带 usage');
+    assert.equal(usage.cache_read_input_tokens, 800, '必须从 inputTokenDetails.cacheReadTokens 读取缓存命中');
+    assert.equal(usage.input_tokens, 200);
+
+    const cr = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    const chatText = await cr.text();
+    assert.ok(chatText.includes('"cached_tokens":800'),
+      'OpenAI Chat 的 prompt_tokens_details.cached_tokens 必须为 800');
+  } finally { await s.close(); }
+});
+
+// 非流式 chat 原先只读 finish 的 totalUsage；上游只在 finish-step 带 usage 时会被误判成零输出（429）。
+test('非流式 chat：只有 finish-step usage 时仍读取 usage，不误判零输出', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop"}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions',
+      { model: 'm', messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    assert.equal(r.status, 200, 'finish-step 已报 outputTokens>0，不能返回 429 零输出');
+    const j = await r.json();
+    assert.deepEqual(j.usage, {
+      prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010,
+      prompt_tokens_details: { cached_tokens: 800 },
+    });
+  } finally { await s.close(); }
+});
+
+// Responses 流式原先只在 finish 读 usage；finish-step 带 usage 时也必须计入（与 ChatTranslator 对齐）。
+test('流式 responses：只有 finish-step usage 时 response.completed 仍带 usage', async () => {
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"text-delta","text":"hi"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":1000,"outputTokens":10,"cachedInputTokens":800}}',
+    '{"type":"finish","finishReason":"stop"}',
+  ] });
+  try {
+    const r = await s.proxy.post('/v1/responses', { model: 'm', stream: true, input: 'hi' }, AUTH);
+    const text = await r.text();
+    const block = text.split('\n\n').find(b => b.includes('event: response.completed'));
+    assert.ok(block, '应发出 response.completed');
+    const j = JSON.parse(block.split('data: ')[1]);
+    assert.equal(j.response.usage.input_tokens, 1000);
+    assert.equal(j.response.usage.input_tokens_details.cached_tokens, 800);
+    assert.equal(j.response.usage.output_tokens, 10);
+  } finally { await s.close(); }
+});

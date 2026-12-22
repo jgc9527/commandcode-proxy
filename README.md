@@ -185,6 +185,12 @@ ccp-console/
 - **近 1 分钟**：近 60 秒 tokens 总量、入/出、近 30 秒每秒 tokens 面积图与峰值。
 - **Command Code 官方用量**：底部一行显示官方账期（本账期）与今日 token 用量（入/出/次数），来自绑定账号后的缓存；未绑定则提示去「账号」页绑定。
 
+### 缓存命中与信息传递
+
+- **Session**：优先级 `x-session-id` → `x-claude-code-session-id` → `session_id` → `prompt_cache_key`（`/v1/messages` 的 `metadata.user_id` 也作为候选）→ 按 `apiKey + model + system + 首条 user 文本` 派生的 UUID；合法 UUID 同时写入信封 `threadId`，非 UUID 省略该键，信封键序固定为 CLI 顺序（原始字节跨请求稳定）。
+- **缓存断点**：客户端在 system / 消息 / tool_result 块上的 `cache_control` 原样下发（Anthropic `tool_result.cache_control` 落到 wire `tool-result`）。客户端没有任何断点时自动补前缀断点：有 system 落在末块（含无 system 时的空格占位块；占位关闭时落到首条 user 文本块），`/v1/messages` 以最终 session 作为兜底触发。
+- **用量解析**：`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens` / `noCacheTokens` 与顶层 `cachedInputTokens` 兼容；`/v1/chat/completions` 非流式与 `/v1/responses` 流式在 `finish-step` 只有 `usage` 时也会计入（`finish.totalUsage` 优先）。
+
 ## 请求记录 · SQLite 持久化、大小限制与按时间筛选
 
 请求记录（遥测）持久化在 SQLite 数据库 `<CCP_ROOT>/requests.db`（`CCP_ROOT` 未设置时为可执行文件所在目录；Docker 中为 `/app`，Linux 一键安装为 `/var/lib/ccp-console`）：

@@ -23,7 +23,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.6.0"
+const AppVersion = "2.6.1"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {

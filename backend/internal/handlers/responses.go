@@ -107,6 +107,7 @@ func handleResponses(c *Ctx) {
 		echoOpts["tools"] = v
 	}
 	ccBody := envelope.BuildCcRequest(chatReq)
+	promptCacheKey, _ := chatReq["prompt_cache_key"].(string)
 	chatReq = nil
 	respReq = nil
 
@@ -124,7 +125,7 @@ func handleResponses(c *Ctx) {
 		acancel()
 	}()
 
-	ccResp, err := startUpstream(actx, apiKey, headers, ccBody)
+	ccResp, err := startUpstream(actx, apiKey, headers, ccBody, promptCacheKey)
 	if err != nil {
 		if aborted || clientCtx.Err() != nil {
 			return

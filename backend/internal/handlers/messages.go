@@ -76,9 +76,18 @@ func handleMessages(c *Ctx) {
 	conv := translate.ConvertAnthropicToOpenAI(anthropicReq)
 	openaiReq := conv.OpenAIReq
 	serverTools := conv.ServerTools
-	ccBody := envelope.BuildCcRequest(openaiReq)
-
+	// Anthropic 客户端把会话标识放在 metadata.user_id 时，作为 session 候选（优先级低于显式 header）。
+	promptCacheKey := strOf(openaiReq["user"])
+	// Anthropic 请求没有 prompt_cache_key 概念；客户端未在任何块上打 cache_control 时，
+	// 用最终 session（显式 header / metadata.user_id / 内容派生）触发前缀断点兜底，
+	// 否则整个 wire 请求没有任何缓存断点，上游无法建立前缀缓存。
+	// 同时写回 openaiReq，web_search 多轮重建信封时也会继续带上断点兜底。
 	headers := httpx.HeaderMap(c.R.Header)
+	ccBody := envelope.BuildCcRequest(openaiReq)
+	sessionID := envelope.GetSessionID(headers, apiKey, promptCacheKey, ccBody)
+	openaiReq["prompt_cache_key"] = sessionID
+	envelope.EnsureCacheBreakpoint(ccBody)
+
 	startTime := NowMs()
 	reqCtx := c.R.Context()
 	clientCtx, cancelClient := context.WithCancel(reqCtx)
@@ -92,26 +101,26 @@ func handleMessages(c *Ctx) {
 	}()
 
 	if stream {
-		messagesStream(c, clientCtx, &attemptCancel, apiKey, headers, model, openaiReq, ccBody, serverTools, startTime, &aborted)
+		messagesStream(c, clientCtx, &attemptCancel, apiKey, headers, promptCacheKey, model, openaiReq, ccBody, serverTools, startTime, &aborted)
 	} else {
-		messagesNonStream(c, clientCtx, &attemptCancel, apiKey, headers, model, openaiReq, ccBody, serverTools, startTime, &aborted)
+		messagesNonStream(c, clientCtx, &attemptCancel, apiKey, headers, promptCacheKey, model, openaiReq, ccBody, serverTools, startTime, &aborted)
 	}
 }
 
 // startUpstream 发 ensureInitialized + forwardToCC。
-func startUpstream(ctx context.Context, apiKey string, headers map[string]string, ccBody map[string]any) (*upstream.UpstreamResponse, error) {
+func startUpstream(ctx context.Context, apiKey string, headers map[string]string, ccBody map[string]any, promptCacheKey string) (*upstream.UpstreamResponse, error) {
 	keystore.EnsureInitialized(ctx, apiKey)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return upstream.ForwardToCC(ctx, ccBody, apiKey, headers, "")
+	return upstream.ForwardToCC(ctx, ccBody, apiKey, headers, promptCacheKey)
 }
 
-func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.CancelFunc, apiKey string, headers map[string]string, model string, openaiReq map[string]any, ccBody map[string]any, serverTools map[string]*translate.ServerTool, startTime int64, aborted *bool) {
+func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.CancelFunc, apiKey string, headers map[string]string, promptCacheKey string, model string, openaiReq map[string]any, ccBody map[string]any, serverTools map[string]*translate.ServerTool, startTime int64, aborted *bool) {
 	cfg := config.Get()
 	actx, acancel := context.WithCancel(clientCtx)
 	*attemptCancel = acancel
-	ccResp, err := startUpstream(actx, apiKey, headers, ccBody)
+	ccResp, err := startUpstream(actx, apiKey, headers, ccBody, promptCacheKey)
 	if err != nil {
 		if *aborted || clientCtx.Err() != nil {
 			logging.Log("warn", "Request cancelled (client disconnected before CC response)", map[string]any{"path": "/v1/messages", "model": model})
@@ -412,7 +421,7 @@ func messagesStream(c *Ctx, clientCtx context.Context, attemptCancel *context.Ca
 			}
 			ccBody = envelope.BuildCcRequest(openaiReq)
 			logging.Log("info", "Web search round", map[string]any{"round": round + 1, "searches": len(assistantToolCalls), "id": messageID})
-			roundResponse, err = upstream.ForwardToCC(actx, ccBody, apiKey, headers, "")
+			roundResponse, err = upstream.ForwardToCC(actx, ccBody, apiKey, headers, promptCacheKey)
 			if err != nil {
 				ctx.UpstreamError = &apierr.Mapped{Status: 502, Body: map[string]any{"error": map[string]any{"message": "Upstream error: " + err.Error(), "type": "proxy_error"}}}
 				emit(sseStr("error", map[string]any{"type": "error", "error": ctx.UpstreamError.Body["error"]}))
@@ -462,11 +471,11 @@ func sseStr(name string, data map[string]any) string {
 	return "event: " + name + "\ndata: " + string(b) + "\n\n"
 }
 
-func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context.CancelFunc, apiKey string, headers map[string]string, model string, openaiReq map[string]any, ccBody map[string]any, serverTools map[string]*translate.ServerTool, startTime int64, aborted *bool) {
+func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context.CancelFunc, apiKey string, headers map[string]string, promptCacheKey string, model string, openaiReq map[string]any, ccBody map[string]any, serverTools map[string]*translate.ServerTool, startTime int64, aborted *bool) {
 	cfg := config.Get()
 	actx, acancel := context.WithCancel(clientCtx)
 	*attemptCancel = acancel
-	ccResp, err := startUpstream(actx, apiKey, headers, ccBody)
+	ccResp, err := startUpstream(actx, apiKey, headers, ccBody, promptCacheKey)
 	if err != nil {
 		if *aborted || clientCtx.Err() != nil {
 			logging.Log("warn", "Request cancelled (client disconnected before CC response)", map[string]any{"path": "/v1/messages", "model": model})
@@ -755,7 +764,7 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 			}
 		}
 		ccBody = envelope.BuildCcRequest(openaiReq)
-		roundResponse, err = upstream.ForwardToCC(actx, ccBody, apiKey, headers, "")
+		roundResponse, err = upstream.ForwardToCC(actx, ccBody, apiKey, headers, promptCacheKey)
 		if err != nil {
 			sendAnthropicError(c, 502, "proxy_error", "Upstream error: "+err.Error(), 10, true, nil)
 			return

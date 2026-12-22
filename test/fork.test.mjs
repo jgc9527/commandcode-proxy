@@ -115,6 +115,45 @@ test('fork: PR #29 兜底 session_id 由请求内容前缀派生（多轮一致�
   } finally { await s.close(); }
 });
 
+test('fork: 派生 session_id 包含 system 段（不同 system 不得撞同一 session）', async () => {
+  const s = await setup();
+  try {
+    const r1 = await s.proxy.post('/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      system: 'system A',
+      messages: [{ role: 'user', content: 'same first' }],
+    }, { 'x-api-key': 'user_test' });
+    await r1.text();
+    const sidA = s.mock.lastGenerate().headers['x-session-id'];
+
+    const r2 = await s.proxy.post('/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      system: 'system B completely different',
+      messages: [{ role: 'user', content: 'same first' }],
+    }, { 'x-api-key': 'user_test' });
+    await r2.text();
+    const sidB = s.mock.lastGenerate().headers['x-session-id'];
+
+    assert.notEqual(sidB, sidA,
+      'system 不同的会话必须派生不同 session（此前 system 因类型断言失败被漏出哈希，导致会话/缓存踩踏）');
+  } finally { await s.close(); }
+});
+
+test('fork: 非 UUID prompt_cache_key 的 wire 原始字节跨请求稳定', async () => {
+  const s = await setup();
+  try {
+    const body = { model: 'm', stream: true, prompt_cache_key: 'cache-key-12345', messages: [{ role: 'user', content: 'hi' }] };
+    const r1 = await s.proxy.post('/v1/chat/completions', body, AUTH);
+    await r1.text();
+    const raw1 = s.mock.lastGenerate().raw;
+    const r2 = await s.proxy.post('/v1/chat/completions', body, AUTH);
+    await r2.text();
+    const raw2 = s.mock.lastGenerate().raw;
+    assert.equal(raw1, raw2,
+      '非 UUID session 也按固定 CLI 键序序列化，不能依赖 Go map 随机键序，否则前缀缓存键不稳定');
+  } finally { await s.close(); }
+});
+
 // ── issue #18：上游 HTTP(S) 代理（零依赖 CONNECT 隧道）──
 // Bun 的 node:http 基于 fetch 实现：CONNECT 方法发起即报 "fetch() URL is invalid"，
 // 且 http.request 的 createConnection 会被忽略（自建连接直连），隧道无法落地。

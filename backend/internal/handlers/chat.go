@@ -599,6 +599,9 @@ func chatNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc, ccR
 			finishReason = translate.MapFinishReason(fr)
 			if tu, ok := event["totalUsage"].(map[string]any); ok {
 				usage = translate.ParseUsage(tu)
+			} else if u, ok := event["usage"].(map[string]any); ok {
+				// 与流式 ChatTranslator 一致：上游只在 finish-step 带 usage 时也要计入。
+				usage = translate.ParseUsage(u)
 			}
 		case "error":
 			*lastCcEvent = evType

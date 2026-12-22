@@ -436,6 +436,9 @@ func ConvertResponsesToChat(respReq map[string]any) map[string]any {
 	}
 
 	out := map[string]any{"model": respReq["model"], "messages": messages, "stream": respReq["stream"] == true}
+	if key := strOf(respReq["prompt_cache_key"]); key != "" {
+		out["prompt_cache_key"] = key
+	}
 	if tools != nil {
 		out["tools"] = tools
 	}
@@ -791,6 +794,15 @@ func (t *ResponsesSseTranslator) ParseLine(line string) []string {
 		})...)
 		t.current.item["arguments"] = args
 		out = append(out, t.sse("response.function_call_arguments.delta", map[string]any{"item_id": t.current.item["id"], "output_index": t.current.index, "delta": args}))
+	case "finish-step":
+		// 与 ChatTranslator 一致：finish-step 可能带本轮 usage，finish 的 totalUsage 会覆盖它。
+		if u, ok := event["usage"].(map[string]any); ok {
+			parsed := ParseUsage(u)
+			t.usage = parsed
+			t.InputTokens = parsed.InputTokens
+			t.OutputTokens = parsed.OutputTokens
+			t.CachedInputTokens = parsed.CachedInputTokens
+		}
 	case "finish":
 		t.sawFinish = true
 		if fr := strOf(event["finishReason"]); fr != "" {

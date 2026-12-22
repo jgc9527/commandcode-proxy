@@ -271,4 +271,165 @@ test('#47 tool_choice: { type: "none" }（Anthropic 格式）同样清空 tools 
   } finally { await s.close(); }
 });
 
+// ── 缓存信息传递（P0）：session / prompt_cache_key / 断点 ──────────────
+
+test('messages：Anthropic tool_result 上的 cache_control 下发到 wire tool-result', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      system: 'plain string system',
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'f', input: {} }] },
+        { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'tu1', content: 'result text', cache_control: { type: 'ephemeral' } },
+        ] },
+      ],
+    }, { 'x-api-key': 'user_test' });
+    const tool = params.messages.find(m => m.role === 'tool');
+    assert.ok(tool, '应产出 tool 消息');
+    assert.deepEqual(tool.content[0].cache_control, { type: 'ephemeral' },
+      'tool_result 上的 cache_control 不能在转换中丢失，否则最后一个断点消失');
+  } finally { await s.close(); }
+});
+
+test('messages：metadata.user_id 作为 session 候选（无显式 session header 时）', async () => {
+  const s = await setup();
+  try {
+    const r = await s.proxy.post('/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      metadata: { user_id: 'user_abc12345_session_xyz' },
+      messages: [{ role: 'user', content: 'hi' }],
+    }, { 'x-api-key': 'user_test' });
+    await r.text();
+    const g = s.mock.lastGenerate();
+    assert.equal(g.headers['x-session-id'], 'user_abc12345_session_xyz',
+      'metadata.user_id 应作为 session 候选，保证同一会话的缓存亲和');
+  } finally { await s.close(); }
+});
+
+test('messages：显式 x-session-id 优先于 metadata.user_id', async () => {
+  const s = await setup();
+  try {
+    const r = await s.proxy.post('/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      metadata: { user_id: 'user_abc12345_session_xyz' },
+      messages: [{ role: 'user', content: 'hi' }],
+    }, { 'x-api-key': 'user_test', 'x-session-id': 'explicit-session-1234' });
+    await r.text();
+    assert.equal(s.mock.lastGenerate().headers['x-session-id'], 'explicit-session-1234',
+      '显式 session header 优先级高于 metadata.user_id');
+  } finally { await s.close(); }
+});
+
+test('responses：prompt_cache_key 透传为 session 候选并补 system 末块断点', async () => {
+  const s = await setup();
+  try {
+    const { params, headers } = await wireMessages(s.proxy, s.mock, '/v1/responses', {
+      model: 'm', stream: true, prompt_cache_key: 'cache-key-12345',
+      instructions: 'sys prompt', input: 'hi',
+    });
+    assert.equal(headers['x-session-id'], 'cache-key-12345',
+      'responses 的 prompt_cache_key 必须参与 session 选择');
+    assert.deepEqual(params.system[0].cache_control, { type: 'ephemeral' },
+      '无客户端断点时，prompt_cache_key 应在 system 末块补断点');
+  } finally { await s.close(); }
+});
+
+// ── 缓存信息传递（P1）：无 system 占位 / messages 断点兜底 / 占位关闭 ──────────
+
+test('chat：prompt_cache_key 且无 system 时，断点落在空格占位块上', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
+      model: 'm', stream: true, prompt_cache_key: 'cache-key-12345',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    assert.deepEqual(params.system, [{ type: 'text', text: ' ', cache_control: { type: 'ephemeral' } }],
+      '无 system 时占位块也必须拿到断点，否则只给 prompt_cache_key 的客户端不会建立任何缓存');
+  } finally { await s.close(); }
+});
+
+test('chat：关闭空格占位后，prompt_cache_key 的断点落到首条 user 文本块', async () => {
+  const s = await setup({ env: { CC_EMPTY_SYSTEM_PLACEHOLDER: 'false' } });
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
+      model: 'm', stream: true, prompt_cache_key: 'cache-key-12345',
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+    assert.equal(params.system, undefined, '占位关闭时不应凭空生成 system');
+    assert.deepEqual(params.messages[0].content[0].cache_control, { type: 'ephemeral' },
+      '没有 system 块时，前缀断点应落到首条 user 文本块');
+  } finally { await s.close(); }
+});
+
+test('chat：无 prompt_cache_key 且无 system 时，占位块不带断点（不改变原有 wire）', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
+      model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }],
+    });
+    assert.deepEqual(params.system, [{ type: 'text', text: ' ' }],
+      '没有 prompt_cache_key 时不应主动补断点');
+  } finally { await s.close(); }
+});
+
+test('messages：无任何客户端断点时，system 末块补前缀断点', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      system: 'plain string system',
+      messages: [{ role: 'user', content: 'hi' }],
+    }, { 'x-api-key': 'user_test' });
+    assert.deepEqual(params.system, [
+      { type: 'text', text: 'plain string system', cache_control: { type: 'ephemeral' } },
+    ], 'messages 无断点时必须兜底补 system 断点，否则 wire 请求完全没有缓存标记');
+  } finally { await s.close(); }
+});
+
+test('messages：无 system 时，占位块也获得断点', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    }, { 'x-api-key': 'user_test' });
+    assert.deepEqual(params.system, [{ type: 'text', text: ' ', cache_control: { type: 'ephemeral' } }]);
+  } finally { await s.close(); }
+});
+
+test('messages：客户端已在 tool_result 上打断点时，不再重复给 system 补断点', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/messages', {
+      model: 'm', max_tokens: 100, stream: true,
+      system: 'plain string system',
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'f', input: {} }] },
+        { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'tu1', content: 'r', cache_control: { type: 'ephemeral' } },
+        ] },
+      ],
+    }, { 'x-api-key': 'user_test' });
+    assert.deepEqual(params.system, [{ type: 'text', text: 'plain string system' }],
+      '已有客户端断点时不应额外补断点');
+    const tool = params.messages.find(m => m.role === 'tool');
+    assert.deepEqual(tool.content[0].cache_control, { type: 'ephemeral' });
+  } finally { await s.close(); }
+});
+
+test('responses：prompt_cache_key 且无 instructions 时，断点落在空格占位块上', async () => {
+  const s = await setup();
+  try {
+    const { params } = await wireMessages(s.proxy, s.mock, '/v1/responses', {
+      model: 'm', stream: true, prompt_cache_key: 'cache-key-12345', input: 'hi',
+    });
+    assert.deepEqual(params.system, [{ type: 'text', text: ' ', cache_control: { type: 'ephemeral' } }],
+      'responses 无 instructions 时也应通过占位块建立前缀断点');
+  } finally { await s.close(); }
+});
+
 
