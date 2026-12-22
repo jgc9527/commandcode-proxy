@@ -149,7 +149,7 @@ ccp-console/
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
-- `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply` · `POST /admin/api/update/ack`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error；`auto` 标记是否由自动更新触发）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）。`GET /admin/api/update` 另返回后台策略与提示标记：`checkIntervalMs`（生效的后台检查间隔，`0` = 已关闭）、`autoUpdate`（是否开启自动更新，`CC_UPDATE_DISABLE` 时为 `false`）、`snoozeMinutes`（「稍后提醒」分钟数）、`autoUpdated{version,at}`（已自动更新待提示，仅存在时返回）；`POST /admin/api/update/ack` 清除 `autoUpdated` 提示标记（写回 `update-state.json`）并返回 `{ok:true}`
+- `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply` · `POST /admin/api/update/ack`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error；`auto` 标记是否由自动更新触发）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）。`GET /admin/api/update` 另返回后台策略与提示标记：`checkIntervalMs`（生效的后台检查间隔，`0` = 已关闭）、`autoUpdate`（是否开启自动更新，`CC_UPDATE_DISABLE` 时为 `false`）、`snoozeMinutes`（「稍后提醒」分钟数）、`applying`（当前是否有更新任务进行中，有则为 `true`）、`autoUpdated{version,at}`（已自动更新待提示，仅存在时返回）；`POST /admin/api/update/apply` 幂等——已有更新任务进行中（例如自动更新正在下载）时返回 `200 {ok:true, alreadyRunning:true, targetVersion}`，不启动第二个任务也不报错，前端直接附着到进度轮询；`POST /admin/api/update/ack` 清除 `autoUpdated` 提示标记（写回 `update-state.json`）并返回 `{ok:true}`
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
@@ -186,7 +186,7 @@ ccp-console/
 - **输入 / 输出 / 缓存读取**：各自数值、占总用量比例与进度条；缓存读取显示占输入的命中率。遥测口径的输入 tokens 含缓存读取与缓存写入（Anthropic `/v1/messages` 同样按总输入记录，响应体里的 `usage.input_tokens` 仍只含非缓存部分）。
 - **近 1 分钟**：近 60 秒 tokens 总量、入/出、近 30 秒每秒 tokens 面积图与峰值。
 - **Command Code 官方用量**：底部一行显示官方账期（本账期）与今日 token 用量（入/出/次数），来自绑定账号后的缓存；未绑定则提示去「账号」页绑定。
-- **Command Code 账号用量**：Token 用量卡下方的独立卡片，展示 5h（5 小时滚动窗口）、一周（每周滚动窗口）、全部（月额度池）三栏进度条：已用 / 上限、占比、已用与剩余金额、超限标记与重置倒计时（5h/一周用官方 `windowLimits` 的 `used/cap/resetAt`；全部由月额度上限 − `monthlyCredits` 推导，上限未知时显示「月额度上限未上报」而不臆造百分比）；数据随总览缓存每 60 秒刷新。
+- **Command Code 账号用量**：Token 用量卡下方的独立卡片，展示今日消费（官方 `todayUsage.totalCost`，仅采纳服务端回显统计起点与本地零点一致的数据；同时显示请求次数与统计起点）以及 5h（5 小时滚动窗口）、一周（每周滚动窗口）、全部（月额度池）三栏进度条：已用 / 上限、占比、已用与剩余金额、超限标记与重置倒计时（5h/一周用官方 `windowLimits` 的 `used/cap/resetAt`；全部由月额度上限 − `monthlyCredits` 推导，上限未知时显示「月额度上限未上报」而不臆造百分比）；数据随总览缓存每 60 秒刷新。
 
 ### 缓存命中与信息传递
 
@@ -252,7 +252,8 @@ ccp-console/
 ### 后台检查间隔与自动更新
 
 - **后台检查间隔**由配置项 `updateCheckIntervalHours`（默认 6 小时，`0` = 关闭后台检查，仍可在「配置 · 版本与更新」手动检查）控制，修改后热生效。旧环境变量 `CC_UPDATE_INTERVAL_MS`（毫秒）仍兼容：非空且可解析为非负整数时优先于配置项（`0` = 关闭）；空字符串视为未设置，回落到配置。
-- **自动更新**（配置项 `autoUpdate`，默认关；也可用 `CC_AUTO_UPDATE=1` 开启）：开启后，后台检查发现新版本且可应用时自动执行与手动更新相同的流程（下载 → SHA-256 校验 → 替换可执行文件 → 重启）；通过配置开启后立即对已发现的新版本生效。同一版本不会重复自动应用。
+- **自动更新**（配置项 `autoUpdate`，默认关；也可用 `CC_AUTO_UPDATE=1` 开启）：开启后，后台检查发现新版本且可应用时自动执行与手动更新相同的流程（下载 → SHA-256 校验 → 替换可执行文件 → 重启）；通过配置开启后立即对已发现的新版本生效。同一版本不会重复自动应用。更新任务进行中时（`/admin/api/update` 的 `applying:true` 或 `/admin/api/update/status` 处于 downloading / verifying / applying / restarting），「配置 · 版本与更新」不显示「立即更新」按钮，而是直接显示该任务的进度；此时再调用 `POST /admin/api/update/apply` 返回 `200 alreadyRunning` 并附着到现有任务，不再提示「已有更新任务在进行中」。
+- **下载超时**：发布资产（约 20MB）使用独立 HTTP 客户端下载，整体时限 10 分钟（由 context 控制），不再复用 20 秒超时的检查客户端，避免慢速网络下下载到 20 秒被截断。
 - **持久化标记**：自动更新替换成功后写入 `<CCP_ROOT>/update-state.json`（`{"autoUpdatedVersion":"x.y.z","autoUpdatedAt":<毫秒时间戳>}`，先写 `.tmp` 再重命名）。重启后的新进程（或下次登录）据此弹出「已自动更新至 vX」提示；每个版本只提示一次——点「知道了」会调用 `POST /admin/api/update/ack` 清除标记，点「稍后提醒」则按 `updateSnoozeMinutes`（默认 30 分钟）延后再次弹出。更新弹窗统一为「稍后提醒」与「知道了」两个按钮。
 
 | 变量 | 默认 | 说明 |

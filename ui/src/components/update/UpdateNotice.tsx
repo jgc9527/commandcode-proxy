@@ -269,6 +269,8 @@ export const UpdateCard: React.FC = () => {
   const [checking, setChecking] = useState(false);
   const percent = percentOf(status);
   const phase = status?.phase || 'idle';
+  // 后端正在执行更新任务（含后台自动更新触发、尚未被轮询接管）时，不显示「立即更新」按钮，避免点击得到「已有更新任务」。
+  const busy = applying || !!info?.applying;
   const doCheck = async () => { setChecking(true); await check(true); setChecking(false); };
   return (
     <Card variant="borderless" styles={{ body: { padding: '18px 24px' } }}>
@@ -286,7 +288,7 @@ export const UpdateCard: React.FC = () => {
         </div>
         <span style={{ display: 'inline-flex', gap: 8 }}>
           <Button icon={<CloudDownloadOutlined />} loading={checking} onClick={doCheck}>检查更新</Button>
-          {info?.updateAvailable && !applying && (
+          {info?.updateAvailable && !busy && (
             <Button type="primary" icon={<ReloadOutlined />} disabled={!info.canApply} onClick={apply}>立即更新到 v{info.latestVersion}</Button>
           )}
         </span>
@@ -301,7 +303,7 @@ export const UpdateCard: React.FC = () => {
           description={<span>当前 v{info.currentVersion} → 最新 v{info.latestVersion}{info.assetName ? '，安装包 ' + info.assetName + '（' + sizeText(info.assetSize) + '）' : ''}。更新后服务会自动重启，控制台会话需要重新登录。</span>}
         />
       )}
-      {(applying || phase === 'done' || phase === 'error') && (
+      {(busy || phase === 'done' || phase === 'error') && (
         <div style={{ marginTop: 14 }}>
           <Progress percent={percent} size="small" status={phase === 'error' ? 'exception' : (phase === 'done' ? 'success' : 'active')} />
           <div style={{ fontSize: 12, color: token.colorTextTertiary, display: 'flex', gap: 8, alignItems: 'center' }}>

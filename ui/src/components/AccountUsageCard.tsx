@@ -1,7 +1,7 @@
 import { Card, Tag, Tooltip, theme } from 'antd';
 import { Link } from '@umijs/max';
 import type { AccountSummary, AccountWindow } from '@/services/admin';
-import { fmtDateTime } from '@/components/kit';
+import { fmtDateTime, fmtNum } from '@/components/kit';
 
 /** 美元金额：常规保留 2 位；非零小额保留到 4 位，避免显示成 $0.00 */
 const fmtUsd = (v?: number | null): string => {
@@ -36,10 +36,11 @@ interface WindowItem {
   missingText: string;
 }
 
-/** Command Code 账号用量卡：5h / 一周 / 全部（月额度池）三个额度窗口的已用、上限、占比与重置时间 */
+/** Command Code 账号用量卡：今日消费 + 5h / 一周 / 全部（月额度池）三个额度窗口的已用、上限、占比与重置时间 */
 export const AccountUsageCard: React.FC<{ account?: AccountSummary | null }> = ({ account }) => {
   const { token } = theme.useToken();
   const credits = account?.credits;
+  const today = account?.todayUsage;
   const items: WindowItem[] = [
     { key: 'fiveHour', label: '5h', hint: '5 小时滚动窗口', w: credits?.fiveHour, missingText: '未上报 5 小时窗口' },
     { key: 'weekly', label: '一周', hint: '每周滚动窗口', w: credits?.weekly, missingText: '未上报每周窗口' },
@@ -51,15 +52,48 @@ export const AccountUsageCard: React.FC<{ account?: AccountSummary | null }> = (
     <Card variant="borderless" styles={{ body: { padding: '20px 24px' } }} data-testid="account-usage">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 12, flexWrap: 'wrap' }}>
         <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Command Code 账号用量</h2>
-        <span style={{ fontSize: 12, color: token.colorTextTertiary }}>{planText || '官方额度窗口 · 后台每 60 秒刷新'}</span>
+        <span style={{ fontSize: 12, color: token.colorTextTertiary }}>{planText || '官方用量与额度窗口 · 后台每 60 秒刷新'}</span>
       </div>
 
       {!account?.loggedIn ? (
         <div style={{ fontSize: 13, color: token.colorTextTertiary, lineHeight: '22px' }}>
-          未绑定 Command Code 账号，<Link to="/account">去「账号」页绑定</Link> 后可查看 5h / 一周 / 全部额度用量。
+          未绑定 Command Code 账号，<Link to="/account">去「账号」页绑定</Link> 后可查看今日消费与 5h / 一周 / 全部额度用量。
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 24 }}>
+          <div key="today" data-testid="account-today-spend" style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+              <Tooltip title="Command Code 官方用量：本地时间今日 00:00 起的消费金额">
+                <span style={{ fontSize: 13, fontWeight: 500, color: token.colorTextSecondary }}>今日消费</span>
+              </Tooltip>
+              {today && (
+                <span style={{ fontSize: 12, color: token.colorTextTertiary, fontVariantNumeric: 'tabular-nums' }}>
+                  {fmtNum(today.totalCount)} 次请求
+                </span>
+              )}
+            </div>
+            {today ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 24, lineHeight: '32px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{fmtUsd(today.totalCost)}</span>
+                  <span style={{ fontSize: 13, color: token.colorTextTertiary }}>今日累计</span>
+                </div>
+                {/* 今日消费没有额度上限，不画进度条，避免被误读为已用满 100%。 */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginTop: 19, fontSize: 12, color: token.colorTextTertiary, flexWrap: 'wrap' }}>
+                  <span>官方计费口径</span>
+                  {today.periodStart ? (
+                    <Tooltip title={`统计起点：${fmtDateTime(today.periodStart)}`}>
+                      <span>本地时间 00:00 起</span>
+                    </Tooltip>
+                  ) : (
+                    <span>本地时间 00:00 起</span>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div style={{ marginTop: 8, fontSize: 12, color: token.colorTextTertiary, lineHeight: '20px' }}>暂未上报今日消费（后台每 60 秒刷新）</div>
+            )}
+          </div>
           {items.map(({ key, label, hint, w, missingText }) => {
             const pct = w ? pctOf(w) : 0;
             const barPct = Math.max(0, Math.min(100, pct));

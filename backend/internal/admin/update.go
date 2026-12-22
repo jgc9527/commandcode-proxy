@@ -2,6 +2,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 
 	"ccp-console/internal/httpx"
@@ -15,8 +16,15 @@ func handleUpdateInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleUpdateApply POST /admin/api/update/apply
+// 幂等：若已有更新任务在进行（例如开启自动更新后由后台检查触发），返回 200 {ok:true, alreadyRunning:true}，
+// 前端据此附着到该任务并显示进度，而不是弹出「已有更新任务在进行中」的错误。
 func handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	if err := update.Apply(); err != nil {
+		if errors.Is(err, update.ErrUpdateInProgress) {
+			st := update.StatusNow()
+			httpx.SendJSON(w, 200, map[string]any{"ok": true, "alreadyRunning": true, "targetVersion": st.TargetVersion})
+			return
+		}
 		httpx.SendJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}

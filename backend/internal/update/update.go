@@ -94,6 +94,8 @@ type Info struct {
 	AutoUpdate      bool         `json:"autoUpdate"`
 	SnoozeMinutes   int          `json:"snoozeMinutes"`
 	AutoUpdated     *AutoUpdated `json:"autoUpdated,omitempty"`
+	// Applying 表示当前有更新任务正在进行（下载/校验/替换/重启），前端据此显示进度而不是「立即更新」按钮。
+	Applying bool `json:"applying,omitempty"`
 }
 
 // Status 是自更新进度（GET /admin/api/update/status）。
@@ -115,14 +117,17 @@ type settings struct {
 }
 
 var (
-	mu               sync.Mutex
-	cfg              settings
-	info             Info
-	status           = Status{Phase: "idle"}
-	checking         bool
-	applying         bool
-	restartFn        func(code int)
-	httpClient       = &http.Client{Timeout: 20 * time.Second}
+	mu         sync.Mutex
+	cfg        settings
+	info       Info
+	status     = Status{Phase: "idle"}
+	checking   bool
+	applying   bool
+	restartFn  func(code int)
+	httpClient = &http.Client{Timeout: 20 * time.Second}
+	// downloadClient 用于下载发布资产（~20MB）：整体时限由 downloadFile 的 10 分钟 context 控制，
+	// 不能复用 20 秒超时的 httpClient，否则慢速网络下下载会被截断为「下载失败：context deadline exceeded」。
+	downloadClient   = &http.Client{}
 	wakeCh           chan struct{}
 	autoStateVersion string
 	autoStateAt      int64
@@ -361,6 +366,7 @@ func GetInfo(force bool) Info {
 	if autoStateVersion != "" {
 		out.AutoUpdated = &AutoUpdated{Version: autoStateVersion, At: autoStateAt}
 	}
+	out.Applying = applying
 	if cfg.disabled {
 		out.Disabled = true
 		out.CanApply = false
@@ -404,7 +410,9 @@ func maybeAutoApply() {
 	}
 	mu.Unlock()
 	if err := startApply(true); err != nil {
-		logging.Log("warn", "Auto update skipped", map[string]any{"version": target, "error": err.Error()})
+		if !errors.Is(err, ErrUpdateInProgress) {
+			logging.Log("warn", "Auto update skipped", map[string]any{"version": target, "error": err.Error()})
+		}
 	} else {
 		logging.Log("info", "Auto update started", map[string]any{"version": target})
 	}
@@ -516,7 +524,11 @@ func fetchLatest() (*releaseResp, error) {
 	return &rel, nil
 }
 
+// ErrUpdateInProgress 表示已有更新任务（手动或自动）正在执行；调用方应接入现有任务的进度而不是报错。
+var ErrUpdateInProgress = errors.New("已有更新任务在进行中")
+
 // Apply 启动自更新（下载 → 校验 → 替换 → 重启），只在后台执行一次。
+// 已有任务在进行中时返回 ErrUpdateInProgress（幂等，不启动第二个任务）。
 func Apply() error { return startApply(false) }
 
 // startApply 是 Apply / 自动更新的公共入口；auto 表示是否由自动更新触发（会写入 update-state.json）。
@@ -533,7 +545,7 @@ func startApply(auto bool) error {
 		return errors.New("自更新已通过 CC_UPDATE_DISABLE 关闭")
 	}
 	if applying {
-		return errors.New("已有更新任务在进行中")
+		return ErrUpdateInProgress
 	}
 	if !info.UpdateAvailable {
 		return errors.New("当前没有可用的新版本")
@@ -578,6 +590,12 @@ func failUpdate(msg string) {
 }
 
 func runApply(target string, auto bool) {
+	// 兜底：任何未预期 panic 都要把 applying 复位并记录错误，避免后续更新永远提示「已有更新任务在进行中」。
+	defer func() {
+		if r := recover(); r != nil {
+			failUpdate(fmt.Sprintf("更新过程发生内部错误：%v", r))
+		}
+	}()
 	exe, err := executablePath()
 	if err != nil {
 		failUpdate("无法定位当前可执行文件：" + err.Error())
@@ -762,7 +780,7 @@ func downloadFile(url, dest string, total int64) error {
 		return err
 	}
 	req.Header.Set("User-Agent", "ccp-console-updater/"+config.AppVersion)
-	resp, err := httpClient.Do(req)
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		return err
 	}

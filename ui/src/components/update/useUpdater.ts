@@ -20,8 +20,15 @@ export function useUpdater(active = true): UpdaterState {
   const timeoutRef = useRef<number | null>(null);
   const infoRef = useRef<UpdateInfo | null>(null);
   infoRef.current = info;
-  // 应用更新前旧进程的启动时间：新进程的 startedAt 必然不同，用于判断重启是否完成（版本号不变时也可靠）
+  // 记录当前进程的启动时间（更新前）：重启后新进程的 startedAt 必然不同，用于判断重启是否完成（版本号不变时也可靠）
   const startedAtRef = useRef<number | null>(null);
+  const rememberStartedAt = useCallback(async () => {
+    try {
+      const r = await fetch('/admin/api/session', { cache: 'no-store' });
+      const j = r.ok ? await r.json().catch(() => null) as { startedAt?: number } | null : null;
+      startedAtRef.current = typeof j?.startedAt === 'number' ? j.startedAt : null;
+    } catch { startedAtRef.current = null; }
+  }, []);
 
   const stop = useCallback(() => {
     if (intervalRef.current !== null) { window.clearInterval(intervalRef.current); intervalRef.current = null; }
@@ -96,6 +103,8 @@ export function useUpdater(active = true): UpdaterState {
         } else if (s.phase === 'done') {
           setApplying(false);
           stop();
+          // 自动更新在后台完成（NO_RESTART 等未重启场景）后刷新一次信息，让「已自动更新」提示及时出现。
+          void check(false);
         } else if (s.phase === 'error') {
           setApplying(false);
           setError(s.error || '更新失败');
@@ -107,7 +116,43 @@ export function useUpdater(active = true): UpdaterState {
         waitForRestart(infoRef.current?.latestVersion);
       }
     }, 800);
-  }, [stop, waitForRestart]);
+  }, [stop, waitForRestart, check]);
+
+  // 已有更新任务在进行中（例如开启自动更新后，检查更新在后台触发了自动下载）：
+  // 进入页面/打开设置时直接附着到该任务的进度，而不是仍显示「立即更新」按钮（点击会得到「已有更新任务」）。
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const s = await api.updateStatus();
+        if (cancelled) return;
+        if (s.phase === 'downloading' || s.phase === 'verifying' || s.phase === 'applying' || s.phase === 'restarting') {
+          await rememberStartedAt();
+          if (cancelled) return;
+          setStatus(s);
+          setApplying(true);
+          startPolling();
+        }
+      } catch { /* 状态接口失败（如未登录）时忽略，由后续操作处理 */ }
+    })();
+    return () => { cancelled = true; };
+  }, [active, rememberStartedAt, startPolling]);
+
+  // 检查结果里后端已在执行更新任务（如开启自动更新后，打开页面/点击「检查更新」触发了自动下载）：
+  // 接管进度轮询，不显示「立即更新」按钮；若轮询尚未启动（如状态接口竞态错过），这里补上。
+  useEffect(() => {
+    if (!active || !info?.applying) return;
+    if (intervalRef.current !== null || timeoutRef.current !== null) return;
+    let cancelled = false;
+    (async () => {
+      await rememberStartedAt();
+      if (cancelled || intervalRef.current !== null || timeoutRef.current !== null) return;
+      setApplying(true);
+      startPolling();
+    })();
+    return () => { cancelled = true; };
+  }, [active, info?.applying, rememberStartedAt, startPolling]);
 
   const apply = useCallback(async () => {
     setError('');
@@ -115,18 +160,15 @@ export function useUpdater(active = true): UpdaterState {
     setStatus({ phase: 'downloading', downloaded: 0, total: info?.assetSize || 0 });
     try {
       // 记录旧进程的 startedAt（更新前）
-      try {
-        const r = await fetch('/admin/api/session', { cache: 'no-store' });
-        const j = r.ok ? await r.json().catch(() => null) as { startedAt?: number } | null : null;
-        startedAtRef.current = typeof j?.startedAt === 'number' ? j.startedAt : null;
-      } catch { startedAtRef.current = null; }
+      await rememberStartedAt();
+      // 若后台已有更新任务（如自动更新），后端返回 200 {ok:true, alreadyRunning:true}，这里直接附着到进度。
       await api.updateApply();
       startPolling();
     } catch (e: any) {
       setError(e?.message || '更新失败');
       setApplying(false);
     }
-  }, [info?.assetSize, startPolling]);
+  }, [info?.assetSize, rememberStartedAt, startPolling]);
 
   return { info, status, applying, error, check, apply };
 }

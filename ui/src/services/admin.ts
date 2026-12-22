@@ -158,6 +158,7 @@ export interface UpdateInfo {
   checkedAt: number; assetName?: string; assetSize?: number; platform: string;
   canApply: boolean; disabled: boolean; error?: string;
   checkIntervalMs?: number; autoUpdate?: boolean; snoozeMinutes?: number; autoUpdated?: AutoUpdatedInfo;
+  applying?: boolean;
 }
 
 export interface UpdateStatus {
@@ -287,7 +288,7 @@ export const api = {
   accessKeyAction: (id: string, action: 'revoke' | 'rotate' | 'reset-usage') => req<{ ok: true; item?: AccessKeyItem; key?: string }>('POST', `/admin/api/access-keys/${id}/${action}`, {}),
   // 自更新
   updateInfo: (refresh = false) => req<UpdateInfo>('GET', '/admin/api/update' + (refresh ? '?refresh=1' : '')),
-  updateApply: () => req<{ ok: true; targetVersion?: string }>('POST', '/admin/api/update/apply', {}),
+  updateApply: () => req<{ ok: true; targetVersion?: string; alreadyRunning?: boolean }>('POST', '/admin/api/update/apply', {}),
   updateStatus: () => req<UpdateStatus>('GET', '/admin/api/update/status'),
   updateAck: () => req<{ ok: true }>('POST', '/admin/api/update/ack', {}),
 };

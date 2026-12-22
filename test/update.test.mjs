@@ -32,8 +32,9 @@ async function startReleaseServer(opts = {}) {
   const checksums = opts.checksums || (sha256(payload) + '  ' + assetName + '\n');
   const version = opts.version || 'v9.9.9';
   const state = { downloads: 0, latestHits: 0 };
+  const gate = opts.gate || null; // 可选 Promise：下载响应等它 resolve 后再返回（模拟慢速下载 / 进行中的任务）
   let base = '';
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/repos/jgc9527/commandcode-proxy/releases/latest') {
       state.latestHits++;
@@ -54,6 +55,8 @@ async function startReleaseServer(opts = {}) {
     }
     if (url.pathname === '/download/' + assetName) {
       state.downloads++;
+      if (gate) await gate;
+      if (res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
       res.end(payload);
       return;
@@ -226,6 +229,74 @@ test('自更新：检测最新版本、鉴权、禁用开关与无更新场景',
     await release3.close();
     rmSync(bin3.dir, { recursive: true, force: true });
     rmSync(s3.cfgDir, { recursive: true, force: true });
+  }
+});
+
+test('自更新：已有任务进行中时再次 apply 幂等返回 alreadyRunning，不会报错也不会重复下载', async () => {
+  const bin = copyBinary();
+  let openGate;
+  const gate = new Promise((resolve) => { openGate = resolve; });
+  const release = await startReleaseServer({ version: 'v9.9.9', gate });
+  const s = await startUpdateProxy({ release, bin });
+  try {
+    const first = await applyUpdate(s.proxy);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.ok, true);
+    assert.equal(first.body.targetVersion, '9.9.9');
+    assert.notEqual(first.body.alreadyRunning, true);
+
+    // 任务进行中：/admin/api/update 的 applying=true；再次点击「立即更新」返回 200 alreadyRunning（不是 400 错误）
+    const infoDuring = await getInfo(s.proxy);
+    assert.equal(infoDuring.body.applying, true, JSON.stringify(infoDuring.body));
+    const second = await applyUpdate(s.proxy);
+    assert.equal(second.status, 200, '进行中重复点击不应报错：' + JSON.stringify(second.body));
+    assert.equal(second.body.ok, true);
+    assert.equal(second.body.alreadyRunning, true);
+    assert.equal(second.body.targetVersion, '9.9.9');
+    // runApply 先重新拉取 release 再开始下载；等下载请求到达后确认只发起了 1 次下载。
+    for (let i = 0; i < 50 && release.state.downloads < 1; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(release.state.downloads, 1, '不应启动第二个下载任务');
+
+    openGate();
+    const done = await waitPhase(s.proxy, ['done', 'error']);
+    assert.equal(done.phase, 'done', JSON.stringify(done));
+    assert.equal(done.auto, undefined, '手动点击触发的任务不应标记为自动更新');
+    const infoAfter = await getInfo(s.proxy);
+    assert.ok(!infoAfter.body.applying, '任务结束后 applying 应复位');
+    assert.deepEqual(readFileSync(bin.dst), release.payload);
+  } finally {
+    openGate();
+    await s.proxy.kill();
+    await release.close();
+    rmSync(bin.dir, { recursive: true, force: true });
+    rmSync(s.cfgDir, { recursive: true, force: true });
+  }
+});
+
+test('自更新：任务失败后 applying 复位，可立即重试而不是一直提示「已有更新任务」', async () => {
+  const bin = copyBinary();
+  const release = await startReleaseServer({
+    version: 'v9.9.9',
+    checksums: '0'.repeat(64) + '  ' + platformAsset() + '\n',
+  });
+  const s = await startUpdateProxy({ release, bin });
+  try {
+    const applied = await applyUpdate(s.proxy);
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    const failed = await waitPhase(s.proxy, ['error', 'done']);
+    assert.equal(failed.phase, 'error');
+    const infoAfter = await getInfo(s.proxy);
+    assert.ok(!infoAfter.body.applying, '失败后 applying 应复位：' + JSON.stringify(infoAfter.body));
+    const retry = await applyUpdate(s.proxy);
+    assert.equal(retry.status, 200, '失败后应允许重试：' + JSON.stringify(retry.body));
+    assert.notEqual(retry.body.alreadyRunning, true, '失败后重试应启动新任务而不是 alreadyRunning');
+    const failed2 = await waitPhase(s.proxy, ['error', 'done']);
+    assert.equal(failed2.phase, 'error');
+  } finally {
+    await s.proxy.kill();
+    await release.close();
+    rmSync(bin.dir, { recursive: true, force: true });
+    rmSync(s.cfgDir, { recursive: true, force: true });
   }
 });
 
