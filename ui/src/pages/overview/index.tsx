@@ -5,7 +5,8 @@ import { Link } from '@umijs/max';
 import { api, type AccountUsage, type Overview, type RequestRecord } from '@/services/admin';
 import { useAdminEvents } from '@/hooks/useAdminEvents';
 import { SignalRail, type RailEvent } from '@/components/SignalRail';
-import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtAgo, fmtCompact, fmtMs, fmtNum, fmtTime } from '@/components/kit';
+import { AccountUsageCard } from '@/components/AccountUsageCard';
+import { EmptyHint, Mono, OutcomeTag, ProtocolTag, fmtAgo, fmtCompact, fmtMs, fmtNum, fmtRate, fmtTime } from '@/components/kit';
 
 const KPI: React.FC<{ title: string; hint?: React.ReactNode; total: React.ReactNode; children?: React.ReactNode; footerLabel: string; footerValue: React.ReactNode }> = ({ title, hint, total, children, footerLabel, footerValue }) => (
   <Card variant="borderless" styles={{ body: { padding: '20px 24px 8px' } }}>
@@ -211,7 +212,7 @@ export default function OverviewPage() {
 
       <Row gutter={[24, 24]}>
         <Col xs={24} sm={12} xl={6}>
-          <KPI title="请求速率" hint="近 1 分钟" total={<>{ov?.rps?.toFixed(1) ?? '0.0'}<small style={{ fontSize: 14, fontWeight: 400, color: 'rgba(0,0,0,.45)', marginLeft: 4 }}>req/s</small></>}
+          <KPI title="请求速率" hint="近 1 分钟" total={<>{fmtRate(ov?.rps)}<small style={{ fontSize: 14, fontWeight: 400, color: 'rgba(0,0,0,.45)', marginLeft: 4 }}>req/s</small></>}
             footerLabel="近 1 分钟请求" footerValue={fmtNum(ov?.req1m ?? 0)}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, color: 'rgba(0,0,0,.65)' }}>
               <span><i style={{ color: '#52c41a', fontStyle: 'normal' }}>▲</i> 延迟中位 <b style={{ fontWeight: 400 }}>{ov?.p50Ms != null ? fmtMs(ov.p50Ms) : '—'}</b></span>
@@ -248,6 +249,8 @@ export default function OverviewPage() {
       </Row>
 
       <TokenUsageCard ov={ov} />
+
+      <AccountUsageCard account={ov?.account} />
 
       <Row gutter={[24, 24]}>
         <Col xs={24} xl={15}>

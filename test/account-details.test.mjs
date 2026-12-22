@@ -72,6 +72,11 @@ test('账号详情：whoami / credits / subscriptions / usage 聚合与账期换
     assert.ok(j.credits.fiveHour.resetAt > Date.now());
     assert.equal(j.credits.weekly.used, 0.5);
     assert.equal(j.credits.weekly.cap, 6);
+    // 「全部」月额度池：官方无 monthly 窗口对象，按套餐表上限 10 − 剩余 9.7 = 已用 0.3
+    assert.equal(j.credits.all.cap, 10);
+    assert.equal(j.credits.all.used, 0.3);
+    assert.equal(j.credits.all.exceeded, false);
+    assert.equal(j.credits.all.resetAt, PLAN_END);
     // usage（账期）与 todayUsage（本地零点起，服务端回显一致才采纳）
     assert.equal(j.usage.totalCount, 12);
     assert.equal(j.usage.totalCost, 0.3);
@@ -108,6 +113,10 @@ test('账号详情：whoami / credits / subscriptions / usage 聚合与账期换
     assert.equal(ov.account.planName, 'Go');
     assert.equal(ov.account.planTier, 'go');
     assert.equal(ov.account.credits.monthlyCredits, 9.7);
+    assert.equal(ov.account.credits.fiveHour.cap, 3);
+    assert.equal(ov.account.credits.weekly.used, 0.5);
+    assert.equal(ov.account.credits.all.cap, 10);
+    assert.equal(ov.account.credits.all.used, 0.3);
     const acc = await (await fetch(proxy.base + '/admin/api/account', { headers: auth })).json();
     assert.equal(acc.planName, 'Go');
     assert.equal(acc.loggedIn, true);
@@ -217,6 +226,7 @@ test('账号详情：未上报字段用 *Reported 表达；未知套餐回显 pl
     assert.equal(j.credits.freeReported, false);
     assert.equal(j.credits.fiveHour.exceeded, true);
     assert.equal(j.credits.weekly, undefined, '未上报的窗口不出现（不是 0）');
+    assert.equal(j.credits.all, undefined, '月额度上限未知时不臆造「全部」窗口');
     assert.equal(j.usage.totalCount, 0);
     assert.equal(j.usage.periodBasis, 'unreported');
     // 未知套餐在模型页应为 fail-open（detected=false）
@@ -224,5 +234,40 @@ test('账号详情：未上报字段用 *Reported 表达；未知套餐回显 pl
     assert.equal(models.plan.source, 'subscription');
     assert.equal(models.plan.detected, false);
     assert.equal(models.counts.available, models.counts.total);
+  } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('账号详情：「全部」月额度池优先用 monthlyCreditsGranted；兼容 credits 内嵌 windowLimits；剩余为 0 时标记超限', async () => {
+  const dir = mkdir({ apiKey: GOOD_KEY });
+  const now = Date.now();
+  const mock = await startAccountUpstream({
+    payloads: {
+      credits: {
+        credits: {
+          monthlyCredits: 0, monthlyCreditsGranted: 12, purchasedCredits: 0, freeCredits: 0, planId: 'individual-go',
+          windowLimits: {
+            fiveHour: { used: 1, cap: 3, exceeded: false, resetAt: now + 60_000 },
+            weekly: { used: 2, cap: 6, exceeded: false, resetAt: now + 120_000 },
+          },
+        },
+      },
+      subscriptions: { data: { planId: 'individual-go-v1', status: 'active', currentPeriodStart: PLAN_START, currentPeriodEnd: PLAN_END } },
+    },
+  });
+  const proxy = await startProxy({ upstreamPort: mock.port, cwd: dir, env: { CC_ADMIN_TOKEN: TOKEN } });
+  try {
+    const j = (await details(proxy)).body;
+    assert.equal(j.credits.fiveHour.cap, 3, '兼容 windowLimits 位于 credits 对象内');
+    assert.equal(j.credits.weekly.used, 2);
+    assert.equal(j.credits.monthlyCreditsGranted, 12);
+    assert.equal(j.credits.all.cap, 12, '服务端上报的 monthlyCreditsGranted 优先于套餐表');
+    assert.equal(j.credits.all.used, 12);
+    assert.equal(j.credits.all.exceeded, true);
+    assert.equal(j.credits.all.resetAt, PLAN_END);
+    const ov = await (await fetch(proxy.base + '/admin/api/overview', { headers: auth })).json();
+    assert.equal(ov.account.credits.fiveHour.used, 1);
+    assert.equal(ov.account.credits.weekly.cap, 6);
+    assert.equal(ov.account.credits.all.cap, 12);
+    assert.equal(ov.account.credits.all.exceeded, true);
   } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
 });

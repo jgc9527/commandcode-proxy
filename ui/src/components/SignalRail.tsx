@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { theme } from 'antd';
 import type { Overview } from '@/services/admin';
-import { fmtUptime } from './kit';
+import { fmtRate, fmtUptime } from './kit';
 import { createRailFx, type LaneKey, type RailFx } from './railFx';
 
 /**
@@ -22,16 +22,12 @@ export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEv
     bg: token.colorBgContainer, border: token.colorBorder, ok: token.colorSuccess, err: token.colorError,
   };
   const P = { chat: '#1677ff', responses: '#722ed1', messages: '#13c2c2', pulse: '#6294FA' };
-  const rps = {
-    chat: (ov?.spark.chat || []).slice(-1)[0] || 0,
-    responses: (ov?.spark.responses || []).slice(-1)[0] || 0,
-    messages: (ov?.spark.messages || []).slice(-1)[0] || 0,
-  };
-  // 用最近 60s 的每分钟总量换算 req/s：spark 是每秒桶（.byProto），这里直接用 Overview 的 rps 总量近似到各 lane 的瞬时值
+  // 各协议 lane 的速率：近 1 分钟平均（req/s），与总览「请求速率」同一口径。
+  // spark 是 60 个每秒桶（.byProto，旧→新），空桶按 0 计。
   const laneRate = (arr?: number[]) => {
-    const a = (arr || []).slice(-5);
+    const a = (arr || []).slice(-60);
     if (!a.length) return 0;
-    return a.reduce((s, x) => s + x, 0) / 5;
+    return a.reduce((s, x) => s + x, 0) / 60;
   };
   const rate = { chat: laneRate(ov?.spark.chat), responses: laneRate(ov?.spark.responses), messages: laneRate(ov?.spark.messages) };
   const inflight = ov?.inflight ?? 0;
@@ -52,7 +48,7 @@ export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEv
   ] as const;
 
   // 迷你 sparkline：把最近 60 桶中的 16 点折线画成 polyline
-  const sparkPoints = (key: keyof typeof rps, y: number) => {
+  const sparkPoints = (key: LaneKey, y: number) => {
     const arr = (ov?.spark?.[key] || []).slice(-16);
     const max = Math.max(1, ...arr);
     const pts = arr.map((v, i) => `${196 + i * 6},${y + 7 - (v / max) * 14}`).join(' ');
@@ -177,7 +173,7 @@ export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEv
                 <text x="20" y={l.y - 4} style={{ fontFamily: 'AlibabaSans, sans-serif', fontSize: 11, fontWeight: 600, letterSpacing: 1.6, fill: v.text1 }}>{l.label}</text>
                 <text x="20" y={l.y + 12} style={{ fontFamily: 'monospace', fontSize: 11, fill: v.text3 }}>{l.path}</text>
                 <polyline points={sparkPoints(l.key, l.y)} fill="none" stroke={l.color} strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" />
-                <text x="300" y={l.y + 5} style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 600, fill: v.text1, fontVariantNumeric: 'tabular-nums' }}>{rate[l.key].toFixed(1)}</text>
+                <text x="330" y={l.y + 5} textAnchor="end" style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 600, fill: v.text1, fontVariantNumeric: 'tabular-nums' }}>{fmtRate(rate[l.key])}</text>
                 <text x="334" y={l.y + 5} style={{ fontFamily: 'monospace', fontSize: 10, fill: v.text3 }}>req/s</text>
               </g>
             ))}

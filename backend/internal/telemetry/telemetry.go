@@ -233,6 +233,31 @@ func bucketFor(sec int64) *bucket {
 	return b
 }
 
+// bucketAt 返回仍对应 sec 的秒桶（不新建、不覆盖其它秒）。该秒已滑出 60 秒窗口、
+// 槽位被更新的秒复用时返回 nil，调用方应跳过统计而不是重置槽位。
+func bucketAt(sec int64) *bucket {
+	b := &buckets[((sec%bucketsN)+bucketsN)%bucketsN]
+	if b.t != sec {
+		return nil
+	}
+	return b
+}
+
+// countBucketRequest 把一个请求计入秒桶的请求数与协议分布（不涉及错误数与 tokens）。
+func countBucketRequest(b *bucket, protocol string, isError bool) {
+	b.total++
+	if isError {
+		b.errors++
+	}
+	if b.byProto == nil {
+		b.byProto = map[string]int{}
+	}
+	switch protocol {
+	case "chat", "responses", "messages":
+		b.byProto[protocol]++
+	}
+}
+
 // ensureToday 在跨天（或首次使用时）从数据库重建今日计数。调用方不得持有 mu。
 func ensureToday() {
 	day := dayStartSec()
@@ -378,6 +403,10 @@ func ringCapFor(maxCount int) int {
 // body 非空时保存截断后的请求体（与 RecordRequest 的捕获上限一致）。
 func BeginRequest(protocol, model string, stream bool, apiKey, upstreamKey, keyID, body string) string {
 	now := time.Now().UnixMilli()
+	// 协议规范化与 buildRecord 一致，保证在途记录与完结记录的协议分布口径相同。
+	if protocol == "" {
+		protocol = "chat"
+	}
 	_, _, bodyMax := limits()
 	reqBody, reqTrunc := trimBody(body, false, bodyMax)
 	mu.Lock()
@@ -390,14 +419,13 @@ func BeginRequest(protocol, model string, stream bool, apiKey, upstreamKey, keyI
 		APIKey: apiKey, UpstreamKey: upstreamKey, RequestBody: reqBody, RequestBodyTruncated: reqTrunc,
 		BytesIn: len(body),
 	}
-	if rec.Protocol == "" {
-		rec.Protocol = "chat"
-	}
 	if keyID != "" {
 		rec.KeyID = keyID
 	}
 	pending[id] = &pendingEntry{seq: mySeq, rec: rec}
-	// 在途请求不计入秒桶 / 今日 token / 内存环；这些只在 RecordRequest 完结时统计一次。
+	// 到达即计入秒桶（按开始时间）：请求速率 / 近 1 分钟请求 / spark 反映请求到达，
+	// 长流式请求在途期间也能看到。错误数、tokens、今日计数与内存环仍在 RecordRequest 完结时统计一次。
+	countBucketRequest(bucketFor(now/1000), rec.Protocol, false)
 	listeners := make([]func(Record), 0, len(subs))
 	for _, cb := range subs {
 		listeners = append(listeners, cb)
@@ -497,17 +525,19 @@ func RecordRequest(in Incoming) Record {
 		records = records[drop:]
 	}
 	trimBodyBudgetLocked()
+	// 秒桶：请求数与协议分布已在 BeginRequest 按到达时间计入（在途即可见），这里不再重复；
+	// 只补错误数（记到仍在窗口内的开始秒桶）与 tokens（记到完结秒）。未经过 BeginRequest 的记录
+	// （如鉴权失败、请求体解析失败）仍在完结时整条计入。
+	if finishedPending {
+		if IsErrorOutcome(rec.Outcome) {
+			if b := bucketAt(rec.TS / 1000); b != nil {
+				b.errors++
+			}
+		}
+	} else {
+		countBucketRequest(bucketFor(ts/1000), rec.Protocol, IsErrorOutcome(rec.Outcome))
+	}
 	b := bucketFor(ts / 1000)
-	b.total++
-	if IsErrorOutcome(rec.Outcome) {
-		b.errors++
-	}
-	if b.byProto == nil {
-		b.byProto = map[string]int{}
-	}
-	if _, ok := map[string]bool{"chat": true, "responses": true, "messages": true}[rec.Protocol]; ok {
-		b.byProto[rec.Protocol]++
-	}
 	b.tokensIn += rec.InputTokens
 	b.tokensOut += rec.OutputTokens
 	b.cachedTok += rec.CachedTokens
@@ -883,13 +913,6 @@ func Window() WindowStats {
 			sparkTok = append(sparkTok, 0)
 		}
 	}
-	recent := 0
-	for i := 0; i < 5; i++ {
-		b := &buckets[((sec-int64(i))%bucketsN+bucketsN)%bucketsN]
-		if b.t == sec-int64(i) {
-			recent += b.total
-		}
-	}
 	lat := []int{}
 	nowMs := time.Now().UnixMilli()
 	for i := len(records) - 1; i >= 0 && len(lat) < 200; i-- {
@@ -909,8 +932,10 @@ func Window() WindowStats {
 		rate = math.Round(float64(errors1m)/float64(req1m)*10000) / 10000
 	}
 	return WindowStats{
-		RPM:         rpm,
-		RPS:         math.Round(float64(recent)/5*100) / 100,
+		RPM: rpm,
+		// 请求速率 = 近 1 分钟平均（req1m / 60），与总览 KPI「近 1 分钟」口径一致。
+		// 旧实现取最近 5 秒桶平均，低频请求结束 5 秒后即归零。
+		RPS:         math.Round(float64(req1m)/60*1000) / 1000,
 		Errors1m:    errors1m,
 		ErrorRate1m: rate,
 		P50Ms:       p50,

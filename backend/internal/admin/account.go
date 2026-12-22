@@ -286,7 +286,8 @@ func AccountSummary() map[string]any {
 			out["credits"] = map[string]any{
 				"monthlyCredits": f.Credits.Monthly, "monthlyReported": f.Credits.MonthlyReported,
 				"purchasedCredits": f.Credits.Purchased, "freeCredits": f.Credits.Free,
-				"fiveHour": f.Credits.FiveHour, "weekly": f.Credits.Weekly,
+				"monthlyCreditsGranted": f.Credits.MonthlyGranted,
+				"fiveHour":              f.Credits.FiveHour, "weekly": f.Credits.Weekly, "all": f.Credits.All,
 			}
 		}
 		if f.Usage != nil {

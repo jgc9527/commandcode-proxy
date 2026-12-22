@@ -315,6 +315,13 @@ test('总览 token 用量：绑定账号后从缓存返回官方今日 / 账期�
     assert.equal(ov.account.usage.totalCount, 12);
     assert.equal(ov.account.todayUsage?.totalTokens, 150);
     assert.equal(ov.account.todayUsage?.totalCount, 2);
+    // 5h / 一周 / 全部 三个额度窗口随 overview 返回
+    assert.equal(ov.account.credits.fiveHour.used, 0);
+    assert.equal(ov.account.credits.fiveHour.cap, 3);
+    assert.equal(ov.account.credits.weekly.used, 0.5);
+    assert.equal(ov.account.credits.weekly.cap, 6);
+    assert.equal(ov.account.credits.all.used, 0.3);
+    assert.equal(ov.account.credits.all.cap, 10);
     assert.ok(!JSON.stringify(ov).includes(GOOD_KEY), 'overview 不回显完整密钥');
   } finally { await proxy.kill(); await mock.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -881,4 +888,84 @@ test('在途请求：/v1/messages 与 /v1/responses 同样在途可见；maxInfl
     assert.ok(after.items.every((x) => x.outcome === 'ok'), '全部完结：' + JSON.stringify(after.items.map((x) => x.outcome)));
     assert.equal((await admin(s, '/admin/api/overview')).body.inflight, 0);
   } finally { release(); await s.close(); }
+});
+
+// ── 请求速率：近 1 分钟平均（req1m / 60），请求到达即计入，低频 / 在途不再显示 0 ──
+test('请求速率：单次请求后 1 分钟窗口内 rps 保持非 0（不再 5 秒归零），spark 按到达秒计入且不重复', async () => {
+  const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN } });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'rate' }], stream: false }, { Authorization: 'Bearer user_abcdef123' });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const ov = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov.req1m, 1, '近 1 分钟请求数为 1');
+    assert.equal(ov.rps, 0.017, 'rps = req1m / 60（1/60 保留 3 位小数）');
+    assert.ok(ov.rps > 0, '单次请求后 rps 不应为 0');
+    assert.equal(ov.spark.chat.reduce((a, b) => a + b, 0), 1, 'spark 只在到达秒计 1 次（完结时不重复计）');
+    assert.equal(ov.spark.responses.reduce((a, b) => a + b, 0), 0);
+    assert.equal(ov.spark.messages.reduce((a, b) => a + b, 0), 0);
+    // 5 秒后仍在 1 分钟窗口内：rps 保持非 0（旧实现 5 秒桶滑出后归零）
+    await new Promise((res) => setTimeout(res, 5200));
+    const ov2 = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov2.req1m, 1);
+    assert.equal(ov2.rps, 0.017, '5 秒后 rps 仍按近 1 分钟平均计算');
+  } finally { await s.close(); }
+});
+
+test('请求速率：在途（pending）请求到达即计入速率 / spark / req1m；错误在完结时记入 errorRate1m', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({
+    env: { CC_ADMIN_TOKEN: TOKEN },
+    onRequest: async (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write('{"type":"text-start"}\n');
+      await gate;
+      res.write('{"type":"text-delta","text":"hi"}\n');
+      res.write('{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":9,"outputTokens":3}}\n');
+      res.end();
+      return true;
+    },
+  });
+  try {
+    const pending = s.proxy.post('/v1/chat/completions', { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'inflight-rate' }], stream: true }, { Authorization: 'Bearer user_abcdef123' });
+    let ov1 = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      ov1 = (await admin(s, '/admin/api/overview')).body;
+      if (ov1.req1m === 1) break;
+    }
+    assert.equal(ov1.inflight, 1);
+    assert.equal(ov1.req1m, 1, '在途请求已计入近 1 分钟请求数');
+    assert.equal(ov1.rps, 0.017, '在途请求已计入请求速率');
+    assert.equal(ov1.spark.chat.reduce((a, b) => a + b, 0), 1, '在途请求到达秒 spark 已 +1');
+    assert.equal(ov1.errorRate1m, 0, '在途不算错误');
+    release();
+    const r = await pending;
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((res) => setTimeout(res, 100));
+    const ov2 = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov2.inflight, 0);
+    assert.equal(ov2.req1m, 1, '完结后不重复计入');
+    assert.equal(ov2.spark.chat.reduce((a, b) => a + b, 0), 1, '完结后 spark 不重复');
+    assert.equal(ov2.errorRate1m, 0);
+  } finally { release(); await s.close(); }
+});
+
+test('请求速率：上游错误计入 errorRate1m，请求本身只计一次', async () => {
+  const s = await setup({ env: { CC_ADMIN_TOKEN: TOKEN }, status: 500, errorBody: JSON.stringify({ error: { message: 'boom' } }) });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: 'err' }], stream: false }, { Authorization: 'Bearer user_abcdef123' });
+    assert.ok(r.status >= 500);
+    await r.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const ov = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov.req1m, 1, '错误请求只计 1 次');
+    assert.equal(ov.errorRate1m, 1, '错误率 100%');
+    assert.equal(ov.rps, 0.017);
+    assert.equal(ov.spark.chat.reduce((a, b) => a + b, 0), 1, 'spark 不重复');
+  } finally { await s.close(); }
 });

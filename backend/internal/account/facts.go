@@ -65,6 +65,12 @@ type Credits struct {
 	FreeReported      bool    `json:"freeReported"`
 	FiveHour          *Window `json:"fiveHour,omitempty"`
 	Weekly            *Window `json:"weekly,omitempty"`
+	// All 是「全部」月额度池窗口（已用 / 月额度上限 / 重置时间）。
+	// 官方接口没有 monthly 窗口对象，由月额度上限（monthlyCreditsGranted 或套餐表）减剩余额度推导；
+	// 上限未知时不出现（不是 0）。
+	All *Window `json:"all,omitempty"`
+	// MonthlyGranted 是 credits.credits.monthlyCreditsGranted（服务端上报的月额度总额，若有）。
+	MonthlyGranted float64 `json:"monthlyCreditsGranted,omitempty"`
 	// PlanID 只是 credits.credits.planId（订阅接口缺失时的回退）。
 	PlanID string `json:"-"`
 }
@@ -471,7 +477,9 @@ func Fetch(ctx context.Context, apiKey string) Facts {
 	// 解析 credits
 	if !creditsRes.failed() {
 		c := &Credits{}
+		var creditsObj map[string]any
 		if cd, ok := objOf(creditsRes.data["credits"]); ok {
+			creditsObj = cd
 			if v, ok := numOf(cd["monthlyCredits"]); ok {
 				c.Monthly, c.MonthlyReported = v, true
 			}
@@ -480,6 +488,9 @@ func Fetch(ctx context.Context, apiKey string) Facts {
 			}
 			if v, ok := numOf(cd["freeCredits"]); ok {
 				c.Free, c.FreeReported = v, true
+			}
+			if v, ok := numOf(cd["monthlyCreditsGranted"]); ok && v > 0 {
+				c.MonthlyGranted = v
 			}
 			c.PlanID, _ = strOf(cd["planId"])
 		}
@@ -499,11 +510,16 @@ func Fetch(ctx context.Context, apiKey string) Facts {
 			w.ResetAt = tsOf(m["resetAt"])
 			return w
 		}
-		if wl, ok := objOf(creditsRes.data["windowLimits"]); ok {
+		// 参考实现（CodexBar）兼容 windowLimits 在根层级或 credits 对象内两种形态。
+		wl, ok := objOf(creditsRes.data["windowLimits"])
+		if !ok && creditsObj != nil {
+			wl, ok = objOf(creditsObj["windowLimits"])
+		}
+		if ok {
 			c.FiveHour = parseWindow(wl["fiveHour"])
 			c.Weekly = parseWindow(wl["weekly"])
 		}
-		if c.MonthlyReported || c.PurchasedReported || c.FreeReported || c.FiveHour != nil || c.Weekly != nil {
+		if c.MonthlyReported || c.PurchasedReported || c.FreeReported || c.FiveHour != nil || c.Weekly != nil || c.MonthlyGranted > 0 {
 			facts.Credits = c
 		}
 	}
@@ -527,6 +543,44 @@ func Fetch(ctx context.Context, apiKey string) Facts {
 			p.Name = planID
 		}
 		facts.Plan = p
+	}
+
+	// 「全部」月额度池窗口：官方 credits 接口只给月额度剩余（monthlyCredits），
+	// 上限优先取服务端上报的 monthlyCreditsGranted，其次按订阅套餐表（仅 active/trialing/未知状态）；
+	// 两者都没有时不臆造上限（All 留空）。已用 = 上限 − 剩余（夹在 [0, 上限]）。
+	if facts.Credits != nil && facts.Credits.MonthlyReported {
+		cap := facts.Credits.MonthlyGranted
+		if cap <= 0 && facts.Plan != nil && facts.Plan.MonthlyCredits != nil && *facts.Plan.MonthlyCredits > 0 {
+			switch strings.ToLower(strings.TrimSpace(facts.Plan.Status)) {
+			case "", "active", "trialing":
+				cap = float64(*facts.Plan.MonthlyCredits)
+			}
+		}
+		if cap > 0 {
+			if facts.Credits.Monthly > cap {
+				// 剩余额度高于已知上限（官方调额或账期刚翻转）：池子至少按剩余额度计，避免负的已用。
+				cap = facts.Credits.Monthly
+			}
+			used := cap - facts.Credits.Monthly
+			if used < 0 {
+				used = 0
+			}
+			if used > cap {
+				used = cap
+			}
+			// 去掉浮点尾差（如 10 - 9.7 = 0.3000000000000007），保留到 1e-6 美元。
+			used = math.Round(used*1e6) / 1e6
+			var resetAt int64
+			if facts.Plan != nil {
+				resetAt = facts.Plan.CurrentPeriodEnd
+			}
+			facts.Credits.All = &Window{
+				Used:     used,
+				Cap:      cap,
+				Exceeded: facts.Credits.Monthly <= 0 || used >= cap,
+				ResetAt:  resetAt,
+			}
+		}
 	}
 
 	// 3) usage/summary ×2（并行，不缓存）

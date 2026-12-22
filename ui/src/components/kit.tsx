@@ -42,6 +42,14 @@ export const OutcomeTag: React.FC<{ outcome?: string; status?: number }> = ({ ou
 
 export const fmtMs = (ms?: number | null) => (ms === null || ms === undefined ? '—' : ms >= 60000 ? `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s` : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
 export const fmtNum = (n?: number | null) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('en-US'));
+/** 请求速率（req/s）：0 显示 0.0；不足 1 时最多保留 3 位小数，避免低频请求被四舍五入成 0.0 */
+export const fmtRate = (r?: number | null): string => {
+  const v = Number(r ?? 0);
+  if (!Number.isFinite(v) || v <= 0) return '0.0';
+  if (v >= 1) return v.toFixed(1);
+  const s = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  return s === '0' ? '<0.001' : s;
+};
 export const fmtTime = (ts?: number | null) => {
   if (!ts) return '—';
   const d = new Date(ts);

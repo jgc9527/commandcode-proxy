@@ -107,7 +107,8 @@ export interface AccountWindow { used: number; cap: number; exceeded: boolean; r
 export interface AccountCredits {
   monthlyCredits: number; purchasedCredits: number; freeCredits: number;
   monthlyReported: boolean; purchasedReported: boolean; freeReported?: boolean;
-  fiveHour?: AccountWindow; weekly?: AccountWindow;
+  monthlyCreditsGranted?: number;
+  fiveHour?: AccountWindow; weekly?: AccountWindow; all?: AccountWindow;
 }
 
 export interface AccountPlan {
