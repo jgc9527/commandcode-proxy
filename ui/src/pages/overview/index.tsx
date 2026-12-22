@@ -154,6 +154,13 @@ export default function OverviewPage() {
   const [recent, setRecent] = useState<RequestRecord[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [railEvent, setRailEvent] = useState<RailEvent | null>(null);
+  const [, setTick] = useState(0);
+  const hasPending = recent.some((r) => r.outcome === 'pending');
+  useEffect(() => {
+    if (!hasPending) return;
+    const t = window.setInterval(() => setTick((x) => x + 1), 500);
+    return () => window.clearInterval(t);
+  }, [hasPending]);
 
   const load = useCallback(async () => {
     try {
@@ -165,8 +172,19 @@ export default function OverviewPage() {
   useEffect(() => { load(); const t = setInterval(() => { api.overview().then(setOv).catch(() => {}); }, 5000); return () => clearInterval(t); }, [load]);
   const connected = useAdminEvents({
     onMetrics: (m) => setOv(m),
+    // SSE 连接（重）建立后重新拉取实时请求列表，补齐断线期间漏掉的 pending → 完结事件
+    onOpen: () => { api.requests({ limit: 60 }).then((r) => setRecent(r.items)).catch(() => {}); },
     onRequest: (r) => {
-      setRecent((cur) => [r, ...cur].slice(0, 60));
+      // 同一 ID 先来 pending（请求开始）再来完结记录：原地更新，不重复占行
+      setRecent((cur) => {
+        const idx = cur.findIndex((x) => x.id === r.id);
+        if (idx >= 0) {
+          const next = cur.slice();
+          next[idx] = r;
+          return next;
+        }
+        return [r, ...cur].slice(0, 60);
+      });
       setRailEvent({ id: r.id, protocol: r.protocol, outcome: r.outcome });
     },
   });
@@ -255,7 +273,7 @@ export default function OverviewPage() {
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><ProtocolTag protocol={r.protocol} /></td>
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><Mono>{r.model || '—'}</Mono></td>
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><OutcomeTag outcome={r.outcome} status={r.status} /></td>
-                        <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><Mono>{fmtMs(r.latencyMs)}</Mono></td>
+                        <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><Mono>{r.outcome === 'pending' ? fmtMs(Math.max(0, Date.now() - r.ts)) : fmtMs(r.latencyMs)}</Mono></td>
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><Mono>{fmtMs(r.ttftMs)}</Mono></td>
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid rgba(5,5,5,.06)' }}><Mono>{r.inputTokens ? `${fmtNum(r.inputTokens)}→${fmtNum(r.outputTokens)}` : '—'}</Mono></td>
                       </tr>

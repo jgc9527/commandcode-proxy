@@ -66,6 +66,8 @@ type Record struct {
 
 // Incoming 是 recordRequest 的输入。
 type Incoming struct {
+	// ID 非空时表示这是 BeginRequest 登记的「进行中」记录的完结（沿用同一 ID 与开始时间）。
+	ID                    string
 	Protocol              string
 	Model                 string
 	Stream                bool
@@ -183,7 +185,17 @@ var (
 	buckets [bucketsN]bucket
 	// today 是自本地零点起的累计 token 用量，用于总览页的「今日 Token 用量」。
 	today totalBucket
+	// pending 是尚未完成的请求（在途）：BeginRequest 登记、RecordRequest 以同一 ID 完结。
+	// 只存在内存里（未完成的请求在进程重启后自然消失），Query / Get / Count 会把它们合并进结果，
+	// 这样请求列表、总览实时请求与数据流在请求进行中就能看到它。
+	pending = map[string]*pendingEntry{}
 )
+
+// pendingEntry 是一条在途请求：seq 是 BeginRequest 预留的序号（完结落库时沿用），rec 是当前快照。
+type pendingEntry struct {
+	seq int64
+	rec Record
+}
 
 // totalBucket 是累计 token 计数（今日 / 全部）。
 type totalBucket struct {
@@ -290,9 +302,9 @@ func TodayTokens() TokenTotals {
 	return TokenTotals{InputTokens: today.in, OutputTokens: today.out, CachedTokens: today.cached, TotalTokens: today.in + today.out, Requests: today.requests}
 }
 
-// IsErrorOutcome 判断 outcome 是否算错误。
+// IsErrorOutcome 判断 outcome 是否算错误（pending 是在途状态，不算错误）。
 func IsErrorOutcome(outcome string) bool {
-	return outcome != "ok" && outcome != "retry_recovered" && outcome != "aborted"
+	return outcome != "ok" && outcome != "retry_recovered" && outcome != "aborted" && outcome != "pending"
 }
 
 // Subscribe 订阅新请求记录（回调收到的是剥离正文与密钥的摘要）；返回取消函数。
@@ -361,17 +373,120 @@ func ringCapFor(maxCount int) int {
 	return capN
 }
 
+// BeginRequest 在请求进入协议 handler 时登记一条「进行中」（outcome = pending）记录并广播 SSE，
+// 这样请求列表 / 总览实时请求 / 数据流在请求还在途时就能看到它。返回的 ID 交给 RecordRequest 完结同一条记录。
+// body 非空时保存截断后的请求体（与 RecordRequest 的捕获上限一致）。
+func BeginRequest(protocol, model string, stream bool, apiKey, upstreamKey, keyID, body string) string {
+	now := time.Now().UnixMilli()
+	_, _, bodyMax := limits()
+	reqBody, reqTrunc := trimBody(body, false, bodyMax)
+	mu.Lock()
+	seq++
+	mySeq := seq
+	id := fmt.Sprintf("req_%s_%s", base36(mySeq), base36(now))
+	rec := Record{
+		ID: id, TS: now, EndTS: now, Protocol: protocol, Model: model, Stream: stream,
+		Status: 200, Outcome: "pending", LatencyMs: 0,
+		APIKey: apiKey, UpstreamKey: upstreamKey, RequestBody: reqBody, RequestBodyTruncated: reqTrunc,
+		BytesIn: len(body),
+	}
+	if rec.Protocol == "" {
+		rec.Protocol = "chat"
+	}
+	if keyID != "" {
+		rec.KeyID = keyID
+	}
+	pending[id] = &pendingEntry{seq: mySeq, rec: rec}
+	// 在途请求不计入秒桶 / 今日 token / 内存环；这些只在 RecordRequest 完结时统计一次。
+	listeners := make([]func(Record), 0, len(subs))
+	for _, cb := range subs {
+		listeners = append(listeners, cb)
+	}
+	summary := Summary(rec)
+	mu.Unlock()
+	for _, cb := range listeners {
+		func() {
+			defer func() { _ = recover() }()
+			cb(summary)
+		}()
+	}
+	return id
+}
+
+// PendingCount 返回当前在途（未完结）的请求数。
+func PendingCount() int {
+	mu.Lock()
+	defer mu.Unlock()
+	return len(pending)
+}
+
+// finishPendingLocked 把在途记录替换为完结记录（保留 seq / TS / ID），并从 pending 移除。
+// 调用方需持有 mu。若该 ID 不在 pending 中（例如 BeginRequest 之前就已完结或重复完结），返回 false。
+func finishPendingLocked(rec *Record) (int64, bool) {
+	p, ok := pending[rec.ID]
+	if !ok {
+		return 0, false
+	}
+	delete(pending, rec.ID)
+	// 开始时间与序号沿用 BeginRequest 时分配的（ID 里的 ts 即开始时间）。
+	rec.TS = p.rec.TS
+	rec.EndTS = time.Now().UnixMilli()
+	if rec.LatencyMs <= 0 {
+		rec.LatencyMs = int(math.Max(0, float64(rec.EndTS-rec.TS)))
+	}
+	// 请求体在 BeginRequest 时已捕获；若完结时调用方没带（或更短），沿用登记时的。
+	if rec.RequestBody == "" && p.rec.RequestBody != "" {
+		rec.RequestBody = p.rec.RequestBody
+		rec.RequestBodyTruncated = p.rec.RequestBodyTruncated
+	}
+	if rec.APIKey == "" && p.rec.APIKey != "" {
+		rec.APIKey = p.rec.APIKey
+	}
+	if rec.UpstreamKey == "" && p.rec.UpstreamKey != "" {
+		rec.UpstreamKey = p.rec.UpstreamKey
+	}
+	if rec.Model == "" && p.rec.Model != "" {
+		rec.Model = p.rec.Model
+	}
+	if !rec.Stream && p.rec.Stream {
+		rec.Stream = true
+	}
+	if rec.KeyID == nil && p.rec.KeyID != nil {
+		rec.KeyID = p.rec.KeyID
+	}
+	if rec.BytesIn == 0 && p.rec.BytesIn > 0 {
+		rec.BytesIn = p.rec.BytesIn
+	}
+	if rec.Protocol == "" {
+		rec.Protocol = p.rec.Protocol
+	}
+	return p.seq, true
+}
+
 // RecordRequest 在协议 handler 出口调用：更新内存统计（秒桶、今日计数、内存环），
 // 写入 SQLite（按当前条数/容量上限裁剪），并通知 SSE 订阅者。
+// 若 in.ID 对应一条在途记录（BeginRequest），沿用该记录的 ID / 开始时间 / 序号原地完结。
 func RecordRequest(in Incoming) Record {
 	ts := time.Now().UnixMilli()
 	maxCount, maxBytes, bodyMax := limits()
 	ensureToday()
 	mu.Lock()
-	seq++
-	mySeq := seq
-	id := fmt.Sprintf("req_%s_%s", base36(mySeq), base36(ts))
-	rec := buildRecord(id, ts, in, bodyMax)
+	var rec Record
+	mySeq := int64(0)
+	finishedPending := false
+	if in.ID != "" {
+		rec = buildRecord(in.ID, ts, in, bodyMax)
+		if s, ok := finishPendingLocked(&rec); ok {
+			mySeq = s
+			finishedPending = true
+		}
+	}
+	if !finishedPending {
+		seq++
+		mySeq = seq
+		id := fmt.Sprintf("req_%s_%s", base36(mySeq), base36(ts))
+		rec = buildRecord(id, ts, in, bodyMax)
+	}
 	records = append(records, rec)
 	if capN := ringCapFor(maxCount); len(records) > capN {
 		// 清零被淘汰槽位里的字符串引用，避免底层数组继续持有正文与密钥。
@@ -437,44 +552,74 @@ type QueryOpts struct {
 // Query 倒序查询，过滤 protocol/outcome/model/q 与时间范围 [From, To]，游标 before（id），limit。
 // 返回的匹配记录已剥离请求体、响应体与密钥明文（摘要），完整内容用 Get 取；
 // total 是满足筛选条件的记录总数，不受 limit / before 影响。
+// 进行中（pending）的在途请求也会合并进结果（按序号倒序），这样请求在途时就能在列表里看到。
 // 优先查 SQLite；数据库不可用或查询失败时退回内存环。
 func Query(o QueryOpts) ([]Record, int) {
 	limit := o.Limit
 	if limit <= 0 {
 		limit = 100
 	}
+	// before 游标解析成 seq（可能在途记录，尚未落库）。
+	beforeSeq := int64(0)
+	if o.Before != "" {
+		beforeSeq = resolveSeq(o.Before)
+	}
+	mu.Lock()
+	pendItems, pendSeqs, pendTotal := pendingMatchesLocked(o, beforeSeq)
+	mu.Unlock()
 	if db := dbConn(); db != nil {
-		items, total, err := queryDB(db, o, limit)
+		items, total, err := queryDB(db, o, limit, beforeSeq)
 		if err == nil {
-			return items, total
+			return mergePending(items, pendItems, pendSeqs, limit), total + pendTotal
 		}
 		warnPersist(err)
 	}
-	return queryMemory(o, limit)
+	mu.Lock()
+	items, total := queryMemoryLocked(o, limit, beforeSeq), countMemoryLocked(o)
+	mu.Unlock()
+	return mergePending(items, pendItems, pendSeqs, limit), total + pendTotal
 }
 
-// queryMemory 是数据库不可用时的降级查询（基于内存环，语义与 queryDB 一致）。
-func queryMemory(o QueryOpts, limit int) ([]Record, int) {
+// resolveSeq 按记录 ID 解析序号：在途记录优先，其次数据库，最后内存环。找不到返回 0。
+func resolveSeq(id string) int64 {
+	mu.Lock()
+	if p, ok := pending[id]; ok {
+		mu.Unlock()
+		return p.seq
+	}
+	mu.Unlock()
+	if db := dbConn(); db != nil {
+		var s int64
+		if err := db.QueryRow(`SELECT seq FROM requests WHERE id = ?`, id).Scan(&s); err == nil {
+			return s
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	return queryMemoryLocked(o, limit), countMemoryLocked(o)
-}
-
-// queryMemoryLocked 在已持有 mu 时查询内存环。
-func queryMemoryLocked(o QueryOpts, limit int) []Record {
-	out := []Record{}
-	start := len(records) - 1
-	if o.Before != "" {
-		for i := len(records) - 1; i >= 0; i-- {
-			if records[i].ID == o.Before {
-				start = i - 1
-				break
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].ID == id {
+			if s, ok := seqFromID(records[i].ID); ok {
+				return s
 			}
 		}
 	}
+	return 0
+}
+
+// pendingMatchesLocked 筛选在途记录：返回满足条件的摘要（按 seq 倒序）、对应 seq 列表与匹配总数
+// （total 不受 beforeSeq 影响）。beforeSeq > 0 时只保留 seq 更小的记录。调用方需持有 mu。
+func pendingMatchesLocked(o QueryOpts, beforeSeq int64) (items []Record, seqs []int64, total int) {
+	if len(pending) == 0 {
+		return nil, nil, 0
+	}
+	entries := make([]*pendingEntry, 0, len(pending))
+	for _, p := range pending {
+		entries = append(entries, p)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].seq > entries[j].seq })
 	needle := strings.ToLower(o.Q)
-	for i := len(records) - 1; i >= 0; i-- {
-		r := &records[i]
+	for _, p := range entries {
+		r := &p.rec
 		if o.From > 0 && r.TS < o.From {
 			continue
 		}
@@ -499,7 +644,111 @@ func queryMemoryLocked(o QueryOpts, limit int) []Record {
 		if needle != "" && !strings.Contains(recordSearchText(*r), needle) {
 			continue
 		}
-		if i <= start && len(out) < limit {
+		total++
+		if beforeSeq > 0 && p.seq >= beforeSeq {
+			continue
+		}
+		items = append(items, Summary(*r))
+		seqs = append(seqs, p.seq)
+	}
+	return items, seqs, total
+}
+
+// mergePending 把已完结记录（seq 倒序）与在途记录（seq 倒序）按 seq 合并，截断到 limit。
+// 若同一 ID 同时出现在两边（在查询间隙刚好完结），以已完结记录为准，跳过在途副本。
+func mergePending(items []Record, pendItems []Record, pendSeqs []int64, limit int) []Record {
+	if len(pendItems) == 0 {
+		return items
+	}
+	seen := make(map[string]struct{}, len(items)+len(pendItems))
+	for i := range items {
+		seen[items[i].ID] = struct{}{}
+	}
+	filteredPend := make([]Record, 0, len(pendItems))
+	filteredSeqs := make([]int64, 0, len(pendSeqs))
+	for i := range pendItems {
+		if _, dup := seen[pendItems[i].ID]; dup {
+			continue
+		}
+		filteredPend = append(filteredPend, pendItems[i])
+		filteredSeqs = append(filteredSeqs, pendSeqs[i])
+	}
+	if len(filteredPend) == 0 {
+		return items
+	}
+	out := make([]Record, 0, limit)
+	i, j := 0, 0
+	for len(out) < limit && (i < len(items) || j < len(filteredPend)) {
+		var sItem int64 = -1
+		if i < len(items) {
+			if s, ok := seqFromID(items[i].ID); ok {
+				sItem = s
+			} else {
+				sItem = 0
+			}
+		}
+		var sPend int64 = -1
+		if j < len(filteredPend) {
+			sPend = filteredSeqs[j]
+		}
+		if j >= len(filteredPend) || (i < len(items) && sItem >= sPend) {
+			out = append(out, items[i])
+			i++
+		} else {
+			out = append(out, filteredPend[j])
+			j++
+		}
+	}
+	return out
+}
+
+// queryMemory 是数据库不可用时的降级查询（基于内存环，语义与 queryDB 一致）。
+func queryMemory(o QueryOpts, limit int) ([]Record, int) {
+	beforeSeq := int64(0)
+	if o.Before != "" {
+		beforeSeq = resolveSeq(o.Before)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return queryMemoryLocked(o, limit, beforeSeq), countMemoryLocked(o)
+}
+
+// queryMemoryLocked 在已持有 mu 时查询内存环（beforeSeq > 0 时只保留 seq 更小的记录）。
+func queryMemoryLocked(o QueryOpts, limit int, beforeSeq int64) []Record {
+	out := []Record{}
+	needle := strings.ToLower(o.Q)
+	for i := len(records) - 1; i >= 0; i-- {
+		r := &records[i]
+		if beforeSeq > 0 {
+			if s, ok := seqFromID(r.ID); ok && s >= beforeSeq {
+				continue
+			}
+		}
+		if o.From > 0 && r.TS < o.From {
+			continue
+		}
+		if o.To > 0 && r.TS > o.To {
+			continue
+		}
+		if o.Protocol != "" && o.Protocol != "all" && r.Protocol != o.Protocol {
+			continue
+		}
+		if o.Outcome != "" && o.Outcome != "all" {
+			if o.Outcome == "error" {
+				if !IsErrorOutcome(r.Outcome) {
+					continue
+				}
+			} else if r.Outcome != o.Outcome {
+				continue
+			}
+		}
+		if o.Model != "" && o.Model != "all" && r.Model != o.Model {
+			continue
+		}
+		if needle != "" && !strings.Contains(recordSearchText(*r), needle) {
+			continue
+		}
+		if len(out) < limit {
 			out = append(out, Summary(*r))
 		}
 	}
@@ -541,9 +790,17 @@ func countMemoryLocked(o QueryOpts) int {
 	return n
 }
 
-// Get 按 id 取记录（含请求体、响应体与密钥明文）。优先查 SQLite，不可用时退回内存环。
+// Get 按 id 取记录（含请求体、响应体与密钥明文）。优先查 SQLite，不可用时退回内存环；
+// 仍在途的请求（pending）返回其当前快照（outcome = "pending"）。
 // 若该记录的正文在内存中已因全局预算被释放（降级路径），正文字段为空、截断标记为 false。
 func Get(id string) (Record, bool) {
+	mu.Lock()
+	if p, ok := pending[id]; ok {
+		rec := p.rec
+		mu.Unlock()
+		return rec, true
+	}
+	mu.Unlock()
 	if db := dbConn(); db != nil {
 		rec, ok, err := getDB(db, id)
 		if err == nil {
@@ -561,11 +818,14 @@ func Get(id string) (Record, bool) {
 	return Record{}, false
 }
 
-// Count 返回当前保留的请求记录总数（数据库可用时以数据库为准）。
+// Count 返回当前保留的请求记录总数（数据库可用时以数据库为准，含在途请求）。
 func Count() int {
+	mu.Lock()
+	pend := len(pending)
+	mu.Unlock()
 	if db := dbConn(); db != nil {
 		if n, err := countDB(db); err == nil {
-			return int(n)
+			return int(n) + pend
 		}
 	}
 	mu.Lock()

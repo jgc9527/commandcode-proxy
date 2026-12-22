@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, DatePicker, Descriptions, Drawer, Input, Select, message, theme } from 'antd';
 import { CopyOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
@@ -57,6 +57,16 @@ export default function RequestsPage() {
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestRecord | null>(null);
   const [loading, setLoading] = useState(false);
+  const itemsRef = useRef<RequestRecord[]>([]);
+  itemsRef.current = items;
+  // 进行中请求的实时耗时：每 500ms 触发一次重渲染（只有存在 pending 行时才跑定时器）
+  const [, setTick] = useState(0);
+  const hasPending = items.some((r) => r.outcome === 'pending') || detail?.outcome === 'pending';
+  useEffect(() => {
+    if (!hasPending) return;
+    const t = window.setInterval(() => setTick((x) => x + 1), 500);
+    return () => window.clearInterval(t);
+  }, [hasPending]);
 
   // 选中的时间范围 → 毫秒时间戳（闭区间）；任一端为空表示该侧不限。
   const [fromMs, toMs] = rangeMs(range);
@@ -75,14 +85,36 @@ export default function RequestsPage() {
 
   useAdminEvents({
     enabled: live,
+    // SSE 连接（重）建立后重新拉取列表，补齐断线期间漏掉的 pending → 完结事件
+    onOpen: () => { if (live) load(); },
     onRequest: (r) => {
       if (!live) return;
       if (!inRange(r.ts)) return;
-      if (protocol !== 'all' && r.protocol !== protocol) return;
-      if (outcome !== 'all' && (outcome === 'error' ? r.outcome !== 'error' : r.outcome !== outcome)) return;
-      if (q && !`${r.id} ${r.model} ${r.protocol} ${r.outcome}`.toLowerCase().includes(q.toLowerCase())) return;
-      setItems((cur) => [r, ...cur].slice(0, LIMIT));
-      setTotal((t) => (t === null ? null : t + 1));
+      // 同一 ID 的 pending → 完结事件：原地替换（不重复计数、不移动位置）
+      const exists = itemsRef.current.some((x) => x.id === r.id);
+      if (!exists) {
+        if (protocol !== 'all' && r.protocol !== protocol) return;
+        if (outcome !== 'all' && (outcome === 'error' ? r.outcome !== 'error' : r.outcome !== outcome)) return;
+        if (q && !`${r.id} ${r.model} ${r.protocol} ${r.outcome}`.toLowerCase().includes(q.toLowerCase())) return;
+      }
+      setItems((cur) => {
+        const idx = cur.findIndex((x) => x.id === r.id);
+        if (idx >= 0) {
+          const next = cur.slice();
+          next[idx] = r;
+          return next;
+        }
+        return [r, ...cur].slice(0, LIMIT);
+      });
+      if (!exists) setTotal((t) => (t === null ? null : t + 1));
+      // 抽屉正开着这条记录：完结时重新拉完整详情（含响应体）
+      setDetail((d) => {
+        if (d && d.id === r.id) {
+          api.request(r.id).then(setDetail).catch(() => {});
+          return r;
+        }
+        return d;
+      });
     },
   });
 
@@ -151,7 +183,7 @@ export default function RequestsPage() {
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{r.model || '—'}</Mono></td>
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><span style={{ fontSize: 12, padding: '2px 6px', borderRadius: 4, background: 'rgba(0,0,0,.04)', color: 'rgba(0,0,0,.65)' }}>{r.stream ? '流式' : '非流式'}</span></td>
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><OutcomeTag outcome={r.outcome} status={r.status} /></td>
-                  <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{fmtMs(r.latencyMs)}</Mono></td>
+                  <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{r.outcome === 'pending' ? fmtMs(Math.max(0, Date.now() - r.ts)) : fmtMs(r.latencyMs)}</Mono></td>
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{fmtMs(r.ttftMs)}</Mono></td>
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{r.inputTokens ? fmtNum(r.inputTokens) : '—'}</Mono></td>
                   <td style={{ padding: '11px 10px', borderBottom: '1px solid rgba(5,5,5,.06)', whiteSpace: 'nowrap' }}><Mono>{r.outputTokens ? fmtNum(r.outputTokens) : '—'}</Mono></td>
@@ -188,7 +220,7 @@ export default function RequestsPage() {
               { key: 'm', label: '模型', children: <Mono>{detail.model || '—'}</Mono> },
               { key: 's', label: '流式', children: detail.stream ? '是' : '否' },
               { key: 'o', label: '结果', children: <OutcomeTag outcome={detail.outcome} status={detail.status} /> },
-              { key: 'l', label: '耗时 / 首字', children: <Mono>{fmtMs(detail.latencyMs)} / {fmtMs(detail.ttftMs)}</Mono> },
+              { key: 'l', label: '耗时 / 首字', children: <Mono>{detail.outcome === 'pending' ? fmtMs(Math.max(0, Date.now() - detail.ts)) + ' …' : fmtMs(detail.latencyMs)} / {fmtMs(detail.ttftMs)}</Mono> },
               { key: 'i', label: '输入 Tokens', children: <Mono>{fmtNum(detail.inputTokens)}（缓存 {fmtNum(detail.cachedTokens)}）</Mono> },
               { key: 'u', label: '输出 Tokens', children: <Mono>{fmtNum(detail.outputTokens)}</Mono> },
               { key: 'r', label: '重试', children: <Mono>{detail.retries}</Mono> },
@@ -220,7 +252,9 @@ export default function RequestsPage() {
               <TimelineItem t={detail.ts} label="收到请求" />
               {detail.retries > 0 && <TimelineItem t={detail.ts} label={`上游闪断，未吐字前重试 ${detail.retries} 次`} color="#faad14" />}
               {detail.ttftMs != null && <TimelineItem t={detail.ts + detail.ttftMs} label="首字输出" />}
-              <TimelineItem t={detail.endTs} label={detail.outcome === 'ok' || detail.outcome === 'retry_recovered' ? `完成（${detail.outcome === 'retry_recovered' ? '重试后成功' : '成功'}）` : `结束：${detail.outcome}`} color={detail.outcome === 'ok' ? '#1677ff' : detail.outcome === 'retry_recovered' ? '#faad14' : '#ff4d4f'} />
+              {detail.outcome === 'pending'
+                ? <TimelineItem t={detail.endTs} label="进行中…" color="#1677ff" />
+                : <TimelineItem t={detail.endTs} label={detail.outcome === 'ok' || detail.outcome === 'retry_recovered' ? `完成（${detail.outcome === 'retry_recovered' ? '重试后成功' : '成功'}）` : `结束：${detail.outcome}`} color={detail.outcome === 'ok' ? '#1677ff' : detail.outcome === 'retry_recovered' ? '#faad14' : '#ff4d4f'} />}
             </ul>
             <BodyBlock
               title="请求体"

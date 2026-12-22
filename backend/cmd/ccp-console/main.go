@@ -258,21 +258,20 @@ func route(w http.ResponseWriter, r *http.Request) {
 
 	cfg := config.Get()
 	isLiveness := path == "/health"
-	release := func() {}
-	if !isLiveness && cfg.MaxInflightEff > 0 {
-		if state.GetInflight() >= cfg.MaxInflightEff {
+	// 在途计数始终统计（/health 除外），总览页「在途请求」与数据流节点据此显示；
+	// 只有配置了 CC_MAX_INFLIGHT 上限时才在超限时拒绝（503）。
+	if !isLiveness {
+		if cfg.MaxInflightEff > 0 && state.GetInflight() >= cfg.MaxInflightEff {
 			logging.Log("warn", "In-flight limit reached, rejecting request", map[string]any{"maxInflight": cfg.MaxInflightEff, "inflight": state.GetInflight(), "path": path})
 			httpx.SendJSON(w, 503, map[string]any{"error": map[string]any{"message": fmt.Sprintf("Too many concurrent requests (limit %d), retry shortly", cfg.MaxInflightEff), "type": "server_busy"}, "retry_after": 5})
 			return
 		}
 		state.IncInflight()
-		released := make(chan struct{})
 		var once bool
-		release = func() {
+		release := func() {
 			if !once {
 				once = true
 				state.DecInflight()
-				close(released)
 			}
 		}
 		// 响应写完（Handler 返回）后释放：用 defer 方式包一层

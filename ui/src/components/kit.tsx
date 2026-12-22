@@ -22,6 +22,7 @@ export const ProtocolTag: React.FC<{ protocol?: string; showPath?: boolean }> = 
 
 export const OutcomeTag: React.FC<{ outcome?: string; status?: number }> = ({ outcome, status }) => {
   const map: Record<string, { text: string; color: string }> = {
+    pending: { text: '进行中', color: '#1677ff' },
     ok: { text: String(status || 200), color: '#389e0d' },
     retry_recovered: { text: '重试后 200', color: '#d48806' },
     error: { text: String(status || '错误'), color: '#cf1322' },
@@ -33,6 +34,9 @@ export const OutcomeTag: React.FC<{ outcome?: string; status?: number }> = ({ ou
     incomplete: { text: '上游流截断 502', color: '#cf1322' },
   };
   const m = map[outcome || 'ok'] || map.ok;
+  if (outcome === 'pending') {
+    return <span style={{ color: m.color, fontWeight: 500, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}><span className="ccp-pending-dot" />进行中</span>;
+  }
   return <span style={{ color: m.color, fontWeight: 500, fontSize: 13 }}>{m.text}</span>;
 };
 

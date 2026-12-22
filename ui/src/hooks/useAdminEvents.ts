@@ -9,6 +9,8 @@ export function useAdminEvents(opts: {
   onMetrics?: (m: Overview) => void;
   onRequest?: (r: RequestRecord) => void;
   onLog?: (l: LogEntry) => void;
+  /** SSE 连接建立 / 重连成功（可用于重新拉一次列表，补齐断线期间漏掉的 pending → 完结事件） */
+  onOpen?: () => void;
   enabled?: boolean;
 }) {
   const [connected, setConnected] = useState(false);
@@ -20,7 +22,7 @@ export function useAdminEvents(opts: {
       onMetrics: (m) => ref.current.onMetrics?.(m),
       onRequest: (r) => ref.current.onRequest?.(r),
       onLog: (l) => ref.current.onLog?.(l),
-      onOpen: () => setConnected(true),
+      onOpen: () => { setConnected(true); ref.current.onOpen?.(); },
       onError: () => setConnected(false),
     });
     return () => { close(); setConnected(false); };

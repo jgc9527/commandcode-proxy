@@ -143,6 +143,7 @@ func Init(root string) {
 	records = nil
 	seq = 0
 	today = totalBucket{}
+	pending = map[string]*pendingEntry{}
 	// 归零秒桶，避免同进程重复 Init（测试）残留
 	buckets = [bucketsN]bucket{}
 	mu.Unlock()
@@ -641,7 +642,8 @@ func queryWhere(o QueryOpts) (string, []any) {
 }
 
 // queryDB 在数据库上执行倒序查询：返回摘要列表（不含正文与密钥）与匹配总数。
-func queryDB(db *sql.DB, o QueryOpts, limit int) ([]Record, int, error) {
+// beforeSeq > 0 时只取 seq 更小的记录（游标由调用方用 resolveSeq 解析，兼容尚未落库的在途记录）。
+func queryDB(db *sql.DB, o QueryOpts, limit int, beforeSeq int64) ([]Record, int, error) {
 	where, args := queryWhere(o)
 	var total int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM requests`+where, args...).Scan(&total); err != nil {
@@ -649,19 +651,13 @@ func queryDB(db *sql.DB, o QueryOpts, limit int) ([]Record, int, error) {
 	}
 	// 游标 before：只取 seq 小于该记录 seq 的记录（id 不存在时视为不限制）。
 	pageWhere, pageArgs := where, append([]any{}, args...)
-	if o.Before != "" {
-		var beforeSeq int64
-		err := db.QueryRow(`SELECT seq FROM requests WHERE id = ?`, o.Before).Scan(&beforeSeq)
-		if err == nil {
-			if pageWhere == "" {
-				pageWhere = " WHERE seq < ?"
-			} else {
-				pageWhere += " AND seq < ?"
-			}
-			pageArgs = append(pageArgs, beforeSeq)
-		} else if err != sql.ErrNoRows {
-			return nil, 0, err
+	if beforeSeq > 0 {
+		if pageWhere == "" {
+			pageWhere = " WHERE seq < ?"
+		} else {
+			pageWhere += " AND seq < ?"
 		}
+		pageArgs = append(pageArgs, beforeSeq)
 	}
 	rows, err := db.Query(`SELECT id, ts, end_ts, protocol, model, stream, status, outcome, error_type, latency_ms, ttft_ms, input_tokens, output_tokens, cached_tokens, retries, key_id, bytes_in, bytes_out, '' AS api_key, '' AS upstream_key, '' AS request_body, '' AS response_body, 0 AS request_body_truncated, 0 AS response_body_truncated FROM requests`+pageWhere+` ORDER BY seq DESC LIMIT ?`, append(pageArgs, limit)...)
 	if err != nil {

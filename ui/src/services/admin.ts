@@ -2,7 +2,7 @@
  * 管理面 API 客户端（/admin/api/*）。会话走 HttpOnly Cookie，credentials 默认 same-origin。
  */
 export type Protocol = 'chat' | 'responses' | 'messages';
-export type Outcome = 'ok' | 'retry_recovered' | 'error' | 'rate_limited' | 'upstream_error' | 'aborted' | 'timeout' | 'zero_output' | 'incomplete';
+export type Outcome = 'pending' | 'ok' | 'retry_recovered' | 'error' | 'rate_limited' | 'upstream_error' | 'aborted' | 'timeout' | 'zero_output' | 'incomplete';
 
 export interface RequestRecord {
   id: string;

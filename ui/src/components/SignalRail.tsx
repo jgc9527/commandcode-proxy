@@ -121,12 +121,15 @@ export const SignalRail: React.FC<{ ov?: Overview; port?: string; event?: RailEv
   // 速率 / 在途变化 → 传给粒子引擎
   useEffect(() => { syncRates(); }, [rate.chat, rate.responses, rate.messages, inflight, syncRates]);
 
-  // 新请求事件 → 从对应通道放出一颗粒子
+  // 新请求事件 → 从对应通道放出一颗粒子。
+  // 同一请求会有两条事件：开始时 outcome=pending（进行中），结束时 outcome=ok/error/…；
+  // 用 id + outcome 作为去重键，两次都放粒子（开始 = 入口火花，结束 = 结果色火花）。
   useEffect(() => {
     if (!event || !fxRef.current) return;
-    if (seenEventRef.current === event.id) return;
-    seenEventRef.current = event.id;
-    const ok = event.outcome === 'ok' || event.outcome === 'retry_recovered' || event.outcome === 'aborted';
+    const key = `${event.id}:${event.outcome}`;
+    if (seenEventRef.current === key) return;
+    seenEventRef.current = key;
+    const ok = event.outcome === 'pending' || event.outcome === 'ok' || event.outcome === 'retry_recovered' || event.outcome === 'aborted';
     fxRef.current.push(laneOf(event.protocol), ok);
   }, [event]);
 

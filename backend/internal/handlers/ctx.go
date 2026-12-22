@@ -36,6 +36,11 @@ type ResState struct {
 	reqTrunc  bool
 	respBody  []byte
 	respTrunc bool
+
+	// protocol / pendingID：WrapHandler 注入协议名；ReadJSONBody 登记在途记录后记下 ID，
+	// 请求结束时 RecordRequest 用同一 ID 原地完结（pending → ok/error/…）。
+	protocol  string
+	pendingID string
 }
 
 // UsageInfo 是遥测 usage。
@@ -156,9 +161,12 @@ func (c *Ctx) WriteSSEHeaders() {
 }
 
 // WrapHandler 对应 wrapHandler：计时、字节/首字计数、finish/close 时落一条遥测记录。
+// 请求体解析完（ReadJSONBody 拿到 model/stream）后立即登记一条「进行中」记录（outcome=pending）并广播 SSE，
+// 请求结束时用同一 ID 完结（outcome 变为 ok / error / …），这样在途请求在列表 / 总览 / 数据流里都能看到。
 func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c := NewCtx(w, r)
+		c.State.protocol = protocol
 		// 客户端断连检测：监听 context 取消
 		done := r.Context().Done()
 		_ = done
@@ -230,6 +238,7 @@ func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 		}
 		proxykeys.AddTokens(r, st.Usage.InputTokens, st.Usage.OutputTokens)
 		telemetry.RecordRequest(telemetry.Incoming{
+			ID:       st.pendingID,
 			Protocol: protocol, Model: model, Stream: stream, Status: status, Outcome: outcome,
 			ErrorType: errorType, LatencyMs: float64(time.Now().UnixMilli() - st.startedAt), TTFTMs: ttft,
 			InputTokens: st.Usage.InputTokens, OutputTokens: st.Usage.OutputTokens, CachedTokens: st.Usage.CachedTokens,
@@ -241,7 +250,52 @@ func WrapHandler(protocol string, fn func(c *Ctx)) http.HandlerFunc {
 	}
 }
 
+// beginPending 在请求体解析完成后登记在途记录（若尚未登记）。返回后 st.pendingID 非空。
+func (c *Ctx) beginPending() {
+	st := c.State
+	if st.pendingID != "" || st.protocol == "" {
+		return
+	}
+	model := ""
+	stream := false
+	if st.ParsedBody != nil {
+		if m, ok := st.ParsedBody["model"].(string); ok {
+			model = m
+		}
+		if s, ok := st.ParsedBody["stream"].(bool); ok {
+			stream = s
+		}
+	}
+	if model == "" {
+		// 与各 handler 的默认模型保持一致（仅用于在途展示，完结时会用真实值覆盖）。
+		switch st.protocol {
+		case "messages":
+			model = "claude-sonnet-4-6"
+		default:
+			model = "deepseek/deepseek-v4-flash"
+		}
+	}
+	effKey := httpx.GetAPIKeyOrConfig(c.R)
+	clientKey := proxykeys.TokenFromRequest(c.R)
+	keyID := ""
+	if id := AccessKeyID(c.R); id != "" {
+		keyID = id
+	} else if effKey != "" {
+		keyID = util.KeyIDOf(effKey)
+	}
+	shownKey := clientKey
+	if shownKey == "" {
+		shownKey = effKey
+	}
+	upstreamKey := ""
+	if effKey != "" && effKey != shownKey {
+		upstreamKey = effKey
+	}
+	st.pendingID = telemetry.BeginRequest(st.protocol, model, stream, shownKey, upstreamKey, keyID, string(st.reqBody))
+}
+
 // ReadJSONBody 读 JSON 体并记录 ParsedBody 与原始请求体（遥测用）。
+// 解析成功后立即登记在途记录（outcome=pending），让请求在途时即可在列表 / 总览 / 数据流中看到。
 func (c *Ctx) ReadJSONBody() (map[string]any, *httpx.BodyError) {
 	v, raw, berr := httpx.ReadBodyRaw(c.R)
 	c.State.captureRequest(raw)
@@ -253,9 +307,10 @@ func (c *Ctx) ReadJSONBody() (map[string]any, *httpx.BodyError) {
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
-		return map[string]any{}, nil
+		m = map[string]any{}
 	}
 	c.State.ParsedBody = m
+	c.beginPending()
 	return m, nil
 }
 

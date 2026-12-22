@@ -716,3 +716,169 @@ test('Command Code 账号绑定：错误回调进入 error 状态；请求头密
     assert.equal((await fetch(s.proxy.base + '/admin/api/account/token', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: s.proxy.base }, body: JSON.stringify({ apiKey: 'user_goodkey123456' }) })).status, 401);
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ── 在途请求可见性：请求进行中就能在 overview.inflight / 请求列表 / 详情 / SSE 中看到 ──
+// 此前：inflight 只在配置了 CC_MAX_INFLIGHT 上限时才统计（默认恒为 0）；记录只在请求结束时才写入，
+// 所以「有在途请求时」数据流与请求监测都不显示任何记录。
+
+test('在途请求：请求进行中 overview.inflight=1、列表出现 pending 记录、详情返回 pending 快照；结束后同 ID 原地完结', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({
+    env: { CC_ADMIN_TOKEN: TOKEN },
+    onRequest: async (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write('{"type":"text-start"}\n');
+      await gate;
+      res.write('{"type":"text-delta","text":"hi"}\n');
+      res.write('{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":9,"outputTokens":3}}\n');
+      res.end();
+      return true;
+    },
+  });
+  try {
+    const reqBody = { model: 'deepseek/deepseek-v4-flash', messages: [{ role: 'user', content: 'in flight' }], stream: true };
+    const pending = s.proxy.post('/v1/chat/completions', reqBody, { Authorization: 'Bearer user_abcdef123' });
+    // 等请求进入 handler 并完成请求体解析
+    let list1 = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      list1 = (await admin(s, '/admin/api/requests')).body;
+      if (list1.total === 1) break;
+    }
+    assert.equal(list1.total, 1, '请求在途时列表就应有 1 条记录');
+    const p = list1.items[0];
+    assert.equal(p.outcome, 'pending', '在途记录 outcome=pending');
+    assert.equal(p.protocol, 'chat');
+    assert.equal(p.model, 'deepseek/deepseek-v4-flash');
+    assert.equal(p.stream, true);
+    assert.ok(!p.apiKey && !p.requestBody, '列表摘要不含密钥与正文');
+    // overview：inflight 始终统计（未配置上限时也是 1）；requests 计数含在途
+    const ov1 = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov1.inflight, 1, '未配置 CC_MAX_INFLIGHT 时在途计数也要统计');
+    assert.equal(ov1.requests, 1, 'overview.requests 含在途记录');
+    // 详情：pending 快照（含请求体与密钥明文）
+    const d1 = (await admin(s, '/admin/api/requests/' + p.id)).body;
+    assert.equal(d1.outcome, 'pending');
+    assert.equal(d1.apiKey, 'user_abcdef123');
+    assert.equal(d1.requestBody, JSON.stringify(reqBody));
+    // 列表过滤：outcome=pending 可筛出；outcome=ok 不含在途；outcome=error 不含在途
+    assert.equal((await admin(s, '/admin/api/requests?outcome=pending')).body.total, 1);
+    assert.equal((await admin(s, '/admin/api/requests?outcome=ok')).body.total, 0);
+    assert.equal((await admin(s, '/admin/api/requests?outcome=error')).body.total, 0);
+    // 时间范围筛选也包含在途（ts 为请求开始时间）
+    assert.equal((await admin(s, `/admin/api/requests?from=${p.ts - 1000}`)).body.total, 1);
+
+    // 让请求在途多停留一会儿，验证 latencyMs 从请求开始算起（而不是从完结时刻算起）
+    await new Promise((res) => setTimeout(res, 150));
+    release();
+    const r = await pending;
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((res) => setTimeout(res, 80));
+    const list2 = (await admin(s, '/admin/api/requests')).body;
+    assert.equal(list2.total, 1, '完结后不新增记录（同 ID 原地更新）');
+    assert.equal(list2.items[0].id, p.id, '完结记录沿用 pending 的 ID');
+    assert.equal(list2.items[0].outcome, 'ok');
+    assert.equal(list2.items[0].inputTokens, 9);
+    assert.ok(list2.items[0].latencyMs >= 100, '耗时从请求开始算起：' + list2.items[0].latencyMs);
+    const ov2 = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov2.inflight, 0, '完结后在途归零');
+    assert.equal(ov2.requests, 1);
+    assert.equal(ov2.tokens.today.requests, 1, '在途期间不计入今日 token，完结时计一次');
+    assert.equal(ov2.tokens.today.totalTokens, 12);
+    // 详情：完整完结记录
+    const d2 = (await admin(s, '/admin/api/requests/' + p.id)).body;
+    assert.equal(d2.outcome, 'ok');
+    assert.equal(d2.inputTokens, 9);
+    assert.ok(d2.responseBody && d2.responseBody.includes('"content":"hi"'));
+    assert.equal((await admin(s, '/admin/api/requests?outcome=pending')).body.total, 0);
+  } finally { release(); await s.close(); }
+});
+
+test('在途请求：SSE 先推 pending 事件，结束时推同 ID 的完结事件（均为摘要，不含密钥/正文）', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({
+    env: { CC_ADMIN_TOKEN: TOKEN },
+    onRequest: async (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write('{"type":"text-start"}\n');
+      await gate;
+      res.write('{"type":"text-delta","text":"hi"}\n');
+      res.write('{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":9,"outputTokens":3}}\n');
+      res.end();
+      return true;
+    },
+  });
+  try {
+    const ac = new AbortController();
+    const res = await fetch(s.proxy.base + '/admin/api/events', { headers: { Authorization: 'Bearer ' + TOKEN }, signal: ac.signal });
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const pump = (async () => { try { for (;;) { const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true }); } } catch { /* aborted */ } })();
+    await new Promise((r) => setTimeout(r, 150));
+    const pending = s.proxy.post('/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: 'sse-pending-secret' }], stream: true }, { Authorization: 'Bearer user_abcdef123' });
+    // 等 pending 事件到达
+    for (let i = 0; i < 60 && !buf.includes('"outcome":"pending"'); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(buf.includes('"outcome":"pending"'), '应收到 pending 的 request 事件');
+    assert.ok(!buf.includes('sse-pending-secret'), 'SSE 帧不含请求体');
+    assert.ok(!buf.includes('user_abcdef123'), 'SSE 帧不含密钥明文');
+    release();
+    await (await pending).text();
+    for (let i = 0; i < 60 && !buf.includes('"outcome":"ok"'); i++) await new Promise((r) => setTimeout(r, 50));
+    ac.abort();
+    await pump;
+    const events = buf.split('\n\n').filter((b) => b.includes('event: request')).map((b) => JSON.parse(b.slice(b.indexOf('data: ') + 6)));
+    assert.equal(events.length, 2, '同一请求两条事件：pending + ok');
+    assert.equal(events[0].id, events[1].id, '两条事件同 ID');
+    assert.equal(events[0].outcome, 'pending');
+    assert.equal(events[1].outcome, 'ok');
+    assert.ok(events.every((e) => !e.apiKey && !e.requestBody && !e.responseBody), '事件均为摘要');
+  } finally { release(); await s.close(); }
+});
+
+test('在途请求：/v1/messages 与 /v1/responses 同样在途可见；maxInflight 上限仍生效', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({
+    env: { CC_ADMIN_TOKEN: TOKEN },
+    onRequest: async (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write('{"type":"text-start"}\n');
+      await gate;
+      res.write('{"type":"text-delta","text":"hi"}\n');
+      res.write('{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":9,"outputTokens":3}}\n');
+      res.end();
+      return true;
+    },
+  });
+  try {
+    const m = s.proxy.post('/v1/messages', { model: 'claude-sonnet-4-6', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-api-key': 'user_abcdef123' });
+    const rp = s.proxy.post('/v1/responses', { model: 'gpt-5.5', stream: true, input: 'hi' }, { Authorization: 'Bearer user_abcdef123' });
+    let list = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      list = (await admin(s, '/admin/api/requests')).body;
+      if (list.total === 2) break;
+    }
+    assert.equal(list.total, 2);
+    const protos = list.items.map((x) => x.protocol).sort();
+    assert.deepEqual(protos, ['messages', 'responses']);
+    assert.ok(list.items.every((x) => x.outcome === 'pending'));
+    const ov = (await admin(s, '/admin/api/overview')).body;
+    assert.equal(ov.inflight, 2);
+    release();
+    await (await m).text();
+    await (await rp).text();
+    await new Promise((res) => setTimeout(res, 100));
+    const after = (await admin(s, '/admin/api/requests')).body;
+    assert.equal(after.total, 2);
+    assert.ok(after.items.every((x) => x.outcome === 'ok'), '全部完结：' + JSON.stringify(after.items.map((x) => x.outcome)));
+    assert.equal((await admin(s, '/admin/api/overview')).body.inflight, 0);
+  } finally { release(); await s.close(); }
+});
