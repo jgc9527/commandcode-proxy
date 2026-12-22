@@ -25,6 +25,7 @@ import (
 	"ccp-console/internal/proxykeys"
 	"ccp-console/internal/state"
 	"ccp-console/internal/telemetry"
+	"ccp-console/internal/update"
 	"ccp-console/internal/upstream"
 )
 
@@ -272,6 +273,8 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		handleUpdateStatus(w, r)
 	case path == "/admin/api/update/apply" && method == "POST":
 		handleUpdateApply(w, r)
+	case path == "/admin/api/update/ack" && method == "POST":
+		handleUpdateAck(w, r)
 	case path == "/admin/api/access-keys" && method == "GET":
 		handleAccessKeysList(w, r)
 	case path == "/admin/api/access-keys" && method == "POST":
@@ -356,6 +359,12 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			if len(fields) > 0 {
 				logging.Log("info", "Config updated via admin", map[string]any{"fields": fields})
 				upstream.ScheduleVersionRefresh()
+				for k := range result.Applied {
+					if k == "autoUpdate" || strings.HasPrefix(k, "update") {
+						update.Reconfigure()
+						break
+					}
+				}
 			}
 		}
 		status := 200

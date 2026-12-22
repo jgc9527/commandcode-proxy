@@ -1,8 +1,8 @@
-import { useModel } from '@umijs/max';
+import { history, useModel } from '@umijs/max';
 import { Alert, Button, Card, Descriptions, Modal, Progress, Spin, Tag, theme } from 'antd';
 import { CloudDownloadOutlined, ReloadOutlined } from '@ant-design/icons';
-import React, { useEffect, useState } from 'react';
-import { type UpdateStatus } from '@/services/admin';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type UpdateInfo, type UpdateStatus } from '@/services/admin';
 import { useUpdater } from './useUpdater';
 
 const PHASE_TEXT: Record<string, string> = {
@@ -29,36 +29,53 @@ function percentOf(status: UpdateStatus | null): number {
   return 0;
 }
 
+const DISMISS_PREFIX = 'ccp-update-dismissed:';      // 旧版已用：知道了（有可用更新）
+const SNOOZE_PREFIX = 'ccp-update-snooze:';          // 稍后提醒到期时间戳 ms（有可用更新）
+const AUTO_ACK_PREFIX = 'ccp-update-auto-ack:';      // 知道了（已自动更新）
+const AUTO_SNOOZE_PREFIX = 'ccp-update-auto-snooze:';// 稍后提醒到期时间戳 ms（已自动更新）
+
 function dismissKey(version?: string): string {
-  return 'ccp-update-dismissed:' + (version || '');
+  return DISMISS_PREFIX + (version || '');
 }
 
-function UpdateDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+function storageGet(key: string): string {
+  try { return localStorage.getItem(key) || ''; } catch { return ''; }
+}
+
+function storageSet(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* ignore */ }
+}
+
+function storageRemove(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* ignore */ }
+}
+
+function snoozeUntil(key: string): number {
+  const raw = storageGet(key);
+  if (!raw) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** 发现新版本（只读提示）：手动更新在「配置 · 版本与更新」卡片的 UpdateCard 中完成。 */
+function UpdateAvailableDialog({ open, info, onSnooze, onAck, onGoSettings }: {
+  open: boolean; info: UpdateInfo | null; onSnooze: () => void; onAck: () => void; onGoSettings: () => void;
+}) {
   const { token } = theme.useToken();
-  const { info, status, applying, error, apply } = useUpdater(open);
-  const percent = percentOf(status);
-  const phase = status?.phase || 'idle';
-  const canApply = !!info?.canApply;
-  const done = phase === 'done';
   return (
     <Modal
       open={open}
       width={640}
       title={info ? <span>发现新版本 <Tag color="blue" style={{ marginInlineEnd: 0 }}>v{info.latestVersion}</Tag></span> : '发现新版本'}
-      onCancel={() => { if (!applying) onClose(); }}
-      closable={!applying}
-      maskClosable={!applying}
-      footer={applying || done ? (
-        <Button onClick={onClose} disabled={applying}>{done ? '关闭' : '更新中…'}</Button>
-      ) : (
+      onCancel={onSnooze}
+      footer={(
         <>
-          <Button onClick={onClose}>稍后</Button>
-          <Button type="primary" disabled={!canApply} icon={<ReloadOutlined />} onClick={apply}>立即更新</Button>
+          <Button onClick={onSnooze}>稍后提醒</Button>
+          <Button type="primary" onClick={onAck}>知道了</Button>
         </>
       )}
     >
       {info?.disabled && <Alert type="info" showIcon style={{ marginBottom: 12 }} title="自更新已通过 CC_UPDATE_DISABLE 关闭。" />}
-      {error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={error} />}
       {info && (
         <Descriptions column={2} size="small" items={[
           { key: 'cur', label: '当前版本', children: <span style={{ fontFamily: 'monospace' }}>v{info.currentVersion}</span> },
@@ -73,21 +90,48 @@ function UpdateDialog({ open, onClose }: { open: boolean; onClose: () => void })
         background: token.colorFillQuaternary, border: '1px solid ' + token.colorBorderSecondary,
         borderRadius: 8, fontSize: 12, lineHeight: '20px', color: token.colorTextSecondary,
       }}>{info?.notes || '（该版本没有填写更新说明）'}</pre>
-      {(applying || done) && (
-        <div style={{ marginTop: 14 }}>
-          <Progress percent={percent} size="small" status={phase === 'error' ? 'exception' : (done ? 'success' : 'active')} />
-          <div style={{ fontSize: 12, color: token.colorTextTertiary, display: 'flex', alignItems: 'center', gap: 8 }}>
-            {phase === 'restarting' && <Spin size="small" />}
-            <span>{PHASE_TEXT[phase] || phase}</span>
-            {status && status.total > 0 && phase === 'downloading' && (
-              <span style={{ marginLeft: 'auto', fontFamily: 'monospace' }}>{sizeText(status.downloaded)} / {sizeText(status.total)}</span>
-            )}
-          </div>
-          {phase === 'restarting' && <div style={{ marginTop: 6, fontSize: 12, color: token.colorTextTertiary }}>更新完成后服务会重启，当前控制台会话保存在内存中，需要重新登录。</div>}
-          {done && <Alert style={{ marginTop: 10 }} type="success" showIcon title="已下载并部署（CC_UPDATE_NO_RESTART：测试模式未重启）。" />}
-        </div>
+      <div style={{ marginTop: 10, fontSize: 12, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+        {info?.releaseUrl && <a href={info.releaseUrl} target="_blank" rel="noreferrer">查看 Release 页面</a>}
+        <a onClick={onGoSettings} style={{ cursor: 'pointer' }}>前往「配置 · 版本与更新」立即更新</a>
+      </div>
+    </Modal>
+  );
+}
+
+/** 已自动更新（只读提示）：服务在后台完成自动更新并重启后提示一次。 */
+function AutoUpdatedDialog({ open, info, onSnooze, onAck }: {
+  open: boolean; info: UpdateInfo | null; onSnooze: () => void; onAck: () => void;
+}) {
+  const { token } = theme.useToken();
+  const at = info?.autoUpdated?.at || 0;
+  return (
+    <Modal
+      open={open}
+      width={640}
+      title={<span>已自动更新至 <Tag color="green" style={{ marginInlineEnd: 0 }}>v{info?.autoUpdated?.version}</Tag></span>}
+      onCancel={onSnooze}
+      footer={(
+        <>
+          <Button onClick={onSnooze}>稍后提醒</Button>
+          <Button type="primary" onClick={onAck}>知道了</Button>
+        </>
       )}
-      {!applying && !done && info?.releaseUrl && (
+    >
+      <div style={{ fontSize: 13, lineHeight: '22px', color: token.colorTextSecondary }}>
+        服务已在后台完成自动更新并重启，当前运行版本为 <span style={{ fontFamily: 'monospace' }}>v{info?.currentVersion || '—'}</span>
+        {at > 0 && <>，更新时间 {new Date(at).toLocaleString('zh-CN')}</>}。
+      </div>
+      {info?.notes && (
+        <>
+          <div style={{ marginTop: 12, fontSize: 12, color: token.colorTextTertiary }}>更新说明</div>
+          <pre style={{
+            margin: '6px 0 0', padding: '10px 12px', maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap',
+            background: token.colorFillQuaternary, border: '1px solid ' + token.colorBorderSecondary,
+            borderRadius: 8, fontSize: 12, lineHeight: '20px', color: token.colorTextSecondary,
+          }}>{info.notes}</pre>
+        </>
+      )}
+      {info?.releaseUrl && (
         <div style={{ marginTop: 10, fontSize: 12 }}>
           <a href={info.releaseUrl} target="_blank" rel="noreferrer">查看 Release 页面</a>
         </div>
@@ -96,27 +140,126 @@ function UpdateDialog({ open, onClose }: { open: boolean; onClose: () => void })
   );
 }
 
-/** 全局更新检测：登录后挂载，发现新版本时弹窗（每个版本只自动弹一次）。 */
+type NoticeMode = 'none' | 'auto' | 'available';
+
+/** 全局更新检测：登录后挂载。优先提示「已自动更新」，其次「发现新版本」；每个版本可稍后提醒（snooze）或永久确认。 */
 export const UpdateNoticeHost: React.FC = () => {
   const { initialState } = useModel('@@initialState');
   const authed = !!initialState?.currentUser?.authenticated;
-  const [open, setOpen] = useState(false);
-  const { info } = useUpdater(authed);
+  const { info, check } = useUpdater(authed);
+  const [mode, setMode] = useState<NoticeMode>('none');
+  const timerRef = useRef<number | null>(null);
+  const evaluateRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
-    if (!authed || !info?.updateAvailable || !info.latestVersion) return;
-    let dismissed = '';
-    try { dismissed = localStorage.getItem(dismissKey(info.latestVersion)) || ''; } catch { /* ignore */ }
-    if (dismissed !== '1') setOpen(true);
-  }, [authed, info?.updateAvailable, info?.latestVersion]);
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
 
-  const close = () => {
-    try { if (info?.latestVersion) localStorage.setItem(dismissKey(info.latestVersion), '1'); } catch { /* ignore */ }
-    setOpen(false);
+  const schedule = useCallback((delay: number) => {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      evaluateRef.current();
+    }, Math.max(500, delay));
+  }, [clearTimer]);
+
+  const snoozeMs = (info?.snoozeMinutes && info.snoozeMinutes > 0 ? info.snoozeMinutes : 30) * 60 * 1000;
+
+  const evaluate = useCallback(() => {
+    clearTimer();
+    if (!authed) { setMode('none'); return; }
+    const now = Date.now();
+    const autoVersion = info?.autoUpdated?.version;
+    if (autoVersion && storageGet(AUTO_ACK_PREFIX + autoVersion) !== '1') {
+      const until = snoozeUntil(AUTO_SNOOZE_PREFIX + autoVersion);
+      if (until > now) {
+        schedule(until - now);
+        setMode('none');
+        return;
+      }
+      setMode('auto');
+      return;
+    }
+    if (info?.updateAvailable && info?.latestVersion) {
+      const v = info.latestVersion;
+      if (storageGet(dismissKey(v)) === '1') { setMode('none'); return; }
+      const until = snoozeUntil(SNOOZE_PREFIX + v);
+      if (until > now) {
+        schedule(until - now);
+        setMode('none');
+        return;
+      }
+      setMode('available');
+      return;
+    }
+    setMode('none');
+  }, [authed, info, clearTimer, schedule]);
+
+  evaluateRef.current = evaluate;
+
+  useEffect(() => { evaluate(); }, [evaluate]);
+  useEffect(() => () => clearTimer(), [clearTimer]);
+
+  const onAutoSnooze = () => {
+    const v = info?.autoUpdated?.version;
+    if (v) storageSet(AUTO_SNOOZE_PREFIX + v, String(Date.now() + snoozeMs));
+    setMode('none');
+    schedule(snoozeMs);
+  };
+
+  const onAutoAck = () => {
+    const v = info?.autoUpdated?.version;
+    if (v) {
+      storageSet(AUTO_ACK_PREFIX + v, '1');
+      storageRemove(AUTO_SNOOZE_PREFIX + v);
+    }
+    setMode('none');
+    api.updateAck().catch(() => {});
+    check(false);
+  };
+
+  const onAvailSnooze = () => {
+    const v = info?.latestVersion;
+    if (v) storageSet(SNOOZE_PREFIX + v, String(Date.now() + snoozeMs));
+    setMode('none');
+    schedule(snoozeMs);
+  };
+
+  const onAvailAck = () => {
+    const v = info?.latestVersion;
+    if (v) {
+      storageSet(dismissKey(v), '1');
+      storageRemove(SNOOZE_PREFIX + v);
+    }
+    setMode('none');
+  };
+
+  const onGoSettings = () => {
+    onAvailSnooze();
+    history.push('/settings');
   };
 
   if (!authed) return null;
-  return <UpdateDialog open={open} onClose={close} />;
+  return (
+    <>
+      <UpdateAvailableDialog
+        open={mode === 'available'}
+        info={info}
+        onSnooze={onAvailSnooze}
+        onAck={onAvailAck}
+        onGoSettings={onGoSettings}
+      />
+      <AutoUpdatedDialog
+        open={mode === 'auto'}
+        info={info}
+        onSnooze={onAutoSnooze}
+        onAck={onAutoAck}
+      />
+    </>
+  );
 };
 
 /** 配置页「版本与更新」卡片：手动检查 / 立即更新，展示进度与错误。 */
@@ -134,6 +277,11 @@ export const UpdateCard: React.FC = () => {
           <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>版本与更新</h2>
           <div style={{ fontSize: 12, color: token.colorTextTertiary, marginTop: 4 }}>
             当前版本 <span style={{ fontFamily: 'monospace' }}>v{info?.currentVersion || '—'}</span> · 从 GitHub Release 检查更新，下载后校验 SHA-256 并替换可执行文件、自动重启。
+            {info && (
+              <span>
+                {' · 后台检查：'}{info.checkIntervalMs ? `每 ${Math.round((info.checkIntervalMs / 3600000) * 10) / 10} 小时` : '已关闭'}{' · 自动更新：'}{info.autoUpdate ? '已开启' : '已关闭'}
+              </span>
+            )}
           </div>
         </div>
         <span style={{ display: 'inline-flex', gap: 8 }}>

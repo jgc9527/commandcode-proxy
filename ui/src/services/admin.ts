@@ -149,11 +149,14 @@ export interface AccessKeysPayload { items: AccessKeyItem[]; count: number; acti
 
 export interface AccessKeyCreateResult { ok: true; key: string; item: AccessKeyItem }
 
+export interface AutoUpdatedInfo { version: string; at: number }
+
 export interface UpdateInfo {
   currentVersion: string; latestVersion?: string; updateAvailable: boolean;
   releaseName?: string; releaseUrl?: string; notes?: string; publishedAt?: string;
   checkedAt: number; assetName?: string; assetSize?: number; platform: string;
   canApply: boolean; disabled: boolean; error?: string;
+  checkIntervalMs?: number; autoUpdate?: boolean; snoozeMinutes?: number; autoUpdated?: AutoUpdatedInfo;
 }
 
 export interface UpdateStatus {
@@ -285,6 +288,7 @@ export const api = {
   updateInfo: (refresh = false) => req<UpdateInfo>('GET', '/admin/api/update' + (refresh ? '?refresh=1' : '')),
   updateApply: () => req<{ ok: true; targetVersion?: string }>('POST', '/admin/api/update/apply', {}),
   updateStatus: () => req<UpdateStatus>('GET', '/admin/api/update/status'),
+  updateAck: () => req<{ ok: true }>('POST', '/admin/api/update/ack', {}),
 };
 
 /** SSE 事件流：断线指数退避重连。返回关闭函数。 */

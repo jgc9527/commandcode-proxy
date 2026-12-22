@@ -27,3 +27,9 @@ func handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 func handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	httpx.SendJSON(w, 200, update.StatusNow())
 }
+
+// handleUpdateAck POST /admin/api/update/ack：清除「已自动更新」提示标记（用户点「知道了」后调用）。
+func handleUpdateAck(w http.ResponseWriter, r *http.Request) {
+	update.AckAutoUpdate()
+	httpx.SendJSON(w, 200, map[string]any{"ok": true})
+}

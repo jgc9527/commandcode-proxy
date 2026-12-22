@@ -45,10 +45,13 @@ const F: FieldDef[] = [
   { key: 'requestLogMaxCount', label: '最多保留条数', desc: '请求记录（SQLite requests.db）最多保留的条数，超出时淘汰最旧记录；0 = 不限条数。', tab: 'records', kind: 'int', unit: '条' },
   { key: 'requestLogMaxMb', label: '数据库容量上限', desc: 'requests.db 的最大占用（MB），超出时按最旧记录开始淘汰直到不超过上限；0 = 不限容量。', tab: 'records', kind: 'int', unit: 'MB' },
   { key: 'requestLogBodyMaxKb', label: '正文捕获上限', desc: '每条请求的请求体 / 响应体各自最多保存的字节数（1–1024 KB），超出部分截断并标记。', tab: 'records', kind: 'int', unit: 'KB' },
+  { key: 'updateCheckIntervalHours', label: '自动检查间隔', desc: '后台每隔多少小时检查一次 GitHub Release（默认 6）；0 = 关闭后台自动检查（仍可在上方手动检查）。', tab: 'update', kind: 'int', unit: '小时' },
+  { key: 'autoUpdate', label: '自动更新', desc: '开启后，后台检查发现新版本会自动下载、校验 SHA-256、替换可执行文件并重启服务；重启后已登录用户会看到一次「已自动更新」提示。', tab: 'update', kind: 'bool' },
+  { key: 'updateSnoozeMinutes', label: '延后提醒时间', desc: '更新弹窗点击「稍后提醒」后，经过多少分钟再次弹出提醒（默认 30）。', tab: 'update', kind: 'int', unit: '分钟' },
 ];
 const TABS = [
   { key: 'basic', label: '基础' }, { key: 'upstream', label: '上游' }, { key: 'behavior', label: '请求行为' },
-  { key: 'limits', label: '限额与超时' }, { key: 'access', label: '访问控制' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' }, { key: 'records', label: '请求记录' },
+  { key: 'limits', label: '限额与超时' }, { key: 'access', label: '访问控制' }, { key: 'device', label: '设备指纹' }, { key: 'models', label: '模型目录' }, { key: 'log', label: '日志' }, { key: 'records', label: '请求记录' }, { key: 'update', label: '版本与更新' },
 ];
 
 export default function SettingsPage() {
@@ -224,6 +227,6 @@ function fmtBytes(n?: number | null): string {
 }
 
 function envNameOf(key: string): string {
-  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', firstTokenTimeoutMs: 'CC_FIRST_TOKEN_TIMEOUT_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', requestLogMaxCount: 'CC_REQUEST_LOG_MAX_COUNT', requestLogMaxMb: 'CC_REQUEST_LOG_MAX_MB', requestLogBodyMaxKb: 'CC_REQUEST_LOG_BODY_MAX_KB', adminToken: 'CC_ADMIN_TOKEN' };
+  const m: Record<string, string> = { port: 'PORT', host: 'HOST', apiBase: 'CC_API_BASE', upstreamProxy: 'CC_UPSTREAM_PROXY', fingerprintSalt: 'CC_FINGERPRINT_SALT', deviceProjectDir: 'CC_DEVICE_PROJECT_DIR', zdr: 'CMD_ZDR', cliMode: 'CC_CLI_MODE', cliSessionMode: 'CC_CLI_SESSION_MODE', webSearch: 'CC_WEB_SEARCH', requireAccessKey: 'CC_REQUIRE_ACCESS_KEY', emptySystemPlaceholder: 'CC_EMPTY_SYSTEM_PLACEHOLDER', useProviderModels: 'CC_USE_PROVIDER_MODELS', modelPlanFilter: 'CC_MODEL_PLAN_FILTER', modelPlanOverride: 'CC_MODEL_PLAN_OVERRIDE', maxBodyMb: 'CC_MAX_BODY_MB', maxInflight: 'CC_MAX_INFLIGHT', streamIdleMs: 'CC_STREAM_IDLE_MS', nonstreamIdleMs: 'CC_NONSTREAM_IDLE_MS', firstTokenTimeoutMs: 'CC_FIRST_TOKEN_TIMEOUT_MS', upstreamRetryMax: 'CC_UPSTREAM_RETRY_MAX', upstreamRetryBaseMs: 'CC_UPSTREAM_RETRY_BASE_MS', clientDrainTimeoutMs: 'CC_CLIENT_DRAIN_TIMEOUT_MS', maxToolImageMb: 'CC_MAX_TOOL_IMAGE_MB', keepaliveTimeoutMs: 'CC_KEEPALIVE_TIMEOUT_MS', webSearchTimeoutMs: 'CC_WEB_SEARCH_TIMEOUT_MS', requestLogMaxCount: 'CC_REQUEST_LOG_MAX_COUNT', requestLogMaxMb: 'CC_REQUEST_LOG_MAX_MB', requestLogBodyMaxKb: 'CC_REQUEST_LOG_BODY_MAX_KB', updateCheckIntervalHours: 'CC_UPDATE_CHECK_INTERVAL_HOURS', autoUpdate: 'CC_AUTO_UPDATE', updateSnoozeMinutes: 'CC_UPDATE_SNOOZE_MINUTES', adminToken: 'CC_ADMIN_TOKEN' };
   return m[key] || key;
 }

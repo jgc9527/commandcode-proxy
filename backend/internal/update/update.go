@@ -13,9 +13,14 @@
 //	CC_UPDATE_DISABLE=1        关闭更新检查与自更新
 //	CC_UPDATE_REPO             GitHub 仓库，默认 jgc9527/commandcode-proxy
 //	CC_UPDATE_API_BASE         GitHub API 基址，默认 https://api.github.com（测试/镜像）
-//	CC_UPDATE_INTERVAL_MS      后台检查间隔，默认 6h；0 = 只按需检查
+//	CC_UPDATE_INTERVAL_MS      旧版后台检查间隔（毫秒）；非空且可解析为非负整数时优先于配置 updateCheckIntervalHours；0 = 只按需检查
+//	CC_UPDATE_INITIAL_DELAY_MS 后台首次检查延迟（毫秒），默认 8000（测试用）
 //	CC_UPDATE_NO_RESTART=1     仅下载/校验/替换，不重启（测试用）
 //	CCP_UPDATE_RESTART_MODE    重启方式：systemd（退出非零码交由 systemd 重启，安装脚本会设置）| spawn（默认）
+//
+// 后台策略由 config 字段 updateCheckIntervalHours / autoUpdate / updateSnoozeMinutes 控制
+// （配置热更新后 admin 调用 Reconfigure 唤醒调度器并尝试自动更新）；自动更新成功后写入
+// <CCP_ROOT>/update-state.json，供重启后的新进程向前端展示一次「已自动更新」提示。
 package update
 
 import (
@@ -63,22 +68,32 @@ type releaseResp struct {
 	Assets      []releaseAsset `json:"assets"`
 }
 
+// AutoUpdated 表示「已自动更新」提示标记（来自 <CCP_ROOT>/update-state.json）。
+type AutoUpdated struct {
+	Version string `json:"version"`
+	At      int64  `json:"at"`
+}
+
 // Info 是更新检查结果（也是 GET /admin/api/update 的响应）。
 type Info struct {
-	CurrentVersion  string `json:"currentVersion"`
-	LatestVersion   string `json:"latestVersion,omitempty"`
-	UpdateAvailable bool   `json:"updateAvailable"`
-	ReleaseName     string `json:"releaseName,omitempty"`
-	ReleaseURL      string `json:"releaseUrl,omitempty"`
-	Notes           string `json:"notes,omitempty"`
-	PublishedAt     string `json:"publishedAt,omitempty"`
-	CheckedAt       int64  `json:"checkedAt"`
-	AssetName       string `json:"assetName,omitempty"`
-	AssetSize       int64  `json:"assetSize,omitempty"`
-	Platform        string `json:"platform"`
-	CanApply        bool   `json:"canApply"`
-	Disabled        bool   `json:"disabled"`
-	Error           string `json:"error,omitempty"`
+	CurrentVersion  string       `json:"currentVersion"`
+	LatestVersion   string       `json:"latestVersion,omitempty"`
+	UpdateAvailable bool         `json:"updateAvailable"`
+	ReleaseName     string       `json:"releaseName,omitempty"`
+	ReleaseURL      string       `json:"releaseUrl,omitempty"`
+	Notes           string       `json:"notes,omitempty"`
+	PublishedAt     string       `json:"publishedAt,omitempty"`
+	CheckedAt       int64        `json:"checkedAt"`
+	AssetName       string       `json:"assetName,omitempty"`
+	AssetSize       int64        `json:"assetSize,omitempty"`
+	Platform        string       `json:"platform"`
+	CanApply        bool         `json:"canApply"`
+	Disabled        bool         `json:"disabled"`
+	Error           string       `json:"error,omitempty"`
+	CheckIntervalMs int64        `json:"checkIntervalMs"`
+	AutoUpdate      bool         `json:"autoUpdate"`
+	SnoozeMinutes   int          `json:"snoozeMinutes"`
+	AutoUpdated     *AutoUpdated `json:"autoUpdated,omitempty"`
 }
 
 // Status 是自更新进度（GET /admin/api/update/status）。
@@ -88,25 +103,29 @@ type Status struct {
 	Total         int64  `json:"total"`
 	TargetVersion string `json:"targetVersion,omitempty"`
 	Error         string `json:"error,omitempty"`
+	Auto          bool   `json:"auto,omitempty"`
 }
 
 type settings struct {
-	disabled   bool
-	repo       string
-	apiBase    string
-	intervalMs int64
-	noRestart  bool
+	disabled       bool
+	repo           string
+	apiBase        string
+	initialDelayMs int64
+	noRestart      bool
 }
 
 var (
-	mu         sync.Mutex
-	cfg        settings
-	info       Info
-	status     = Status{Phase: "idle"}
-	checking   bool
-	applying   bool
-	restartFn  func(code int)
-	httpClient = &http.Client{Timeout: 20 * time.Second}
+	mu               sync.Mutex
+	cfg              settings
+	info             Info
+	status           = Status{Phase: "idle"}
+	checking         bool
+	applying         bool
+	restartFn        func(code int)
+	httpClient       = &http.Client{Timeout: 20 * time.Second}
+	wakeCh           chan struct{}
+	autoStateVersion string
+	autoStateAt      int64
 )
 
 // SetRestartHook 注册重启回调（由 main 注入：记录退出码 code、刷盘并关闭监听；
@@ -134,14 +153,14 @@ func envInt64(name string, def int64) int64 {
 	return n
 }
 
-// Init 解析环境变量、清理上次更新残留并启动后台检查。
+// Init 解析环境变量、清理上次更新残留、恢复持久化状态并启动后台检查调度器。
 func Init() {
 	cfg = settings{
-		disabled:   envBool("CC_UPDATE_DISABLE"),
-		repo:       strings.TrimSpace(os.Getenv("CC_UPDATE_REPO")),
-		apiBase:    strings.TrimSpace(os.Getenv("CC_UPDATE_API_BASE")),
-		intervalMs: envInt64("CC_UPDATE_INTERVAL_MS", int64(6*time.Hour/time.Millisecond)),
-		noRestart:  envBool("CC_UPDATE_NO_RESTART"),
+		disabled:       envBool("CC_UPDATE_DISABLE"),
+		repo:           strings.TrimSpace(os.Getenv("CC_UPDATE_REPO")),
+		apiBase:        strings.TrimSpace(os.Getenv("CC_UPDATE_API_BASE")),
+		initialDelayMs: envInt64("CC_UPDATE_INITIAL_DELAY_MS", 8000),
+		noRestart:      envBool("CC_UPDATE_NO_RESTART"),
 	}
 	if cfg.repo == "" {
 		cfg.repo = defaultRepo
@@ -151,6 +170,7 @@ func Init() {
 	}
 	cfg.apiBase = strings.TrimRight(cfg.apiBase, "/")
 	cleanupLeftovers()
+	loadPersistedState()
 	mu.Lock()
 	info = Info{CurrentVersion: config.AppVersion, Platform: runtime.GOOS + "/" + runtime.GOARCH, Disabled: cfg.disabled}
 	mu.Unlock()
@@ -158,16 +178,153 @@ func Init() {
 		logging.Log("info", "Auto update disabled", nil)
 		return
 	}
-	if cfg.intervalMs > 0 {
-		go func() {
-			time.Sleep(8 * time.Second)
-			Check(false)
-			t := time.NewTicker(time.Duration(cfg.intervalMs) * time.Millisecond)
-			for range t.C {
-				Check(false)
+	// 即使当前检查间隔为 0 也启动调度器：间隔为 0 时阻塞在 wakeCh 上，
+	// 之后通过配置开启间隔（Reconfigure 唤醒）即可生效。
+	startScheduler()
+}
+
+// startScheduler 启动后台检查调度器：首次等待 initialDelayMs，之后按 effectiveIntervalMs() 周期检查；
+// 间隔为 0 时阻塞等待 wakeCh（Reconfigure 唤醒后重新计算间隔）。
+func startScheduler() {
+	wake := make(chan struct{}, 1)
+	mu.Lock()
+	wakeCh = wake
+	mu.Unlock()
+	go func() {
+		first := true
+		for {
+			iv := effectiveIntervalMs()
+			if iv <= 0 {
+				<-wake
+				continue
 			}
-		}()
+			wait := time.Duration(iv) * time.Millisecond
+			if first {
+				wait = time.Duration(cfg.initialDelayMs) * time.Millisecond
+				first = false
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				Check(false)
+				maybeAutoApply()
+			case <-wake:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}
+		}
+	}()
+}
+
+// effectiveIntervalMs 返回生效的后台检查间隔（毫秒）；0 = 关闭后台检查。
+// 旧环境变量 CC_UPDATE_INTERVAL_MS 非空且可解析为非负整数时优先于配置。
+func effectiveIntervalMs() int64 {
+	if raw := strings.TrimSpace(os.Getenv("CC_UPDATE_INTERVAL_MS")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+			return n
+		}
 	}
+	c := config.Get()
+	if c == nil {
+		return int64(6 * time.Hour / time.Millisecond)
+	}
+	return c.UpdateCheckIntervalMsEff
+}
+
+// effectiveSnoozeMinutes 返回生效的「稍后提醒」分钟数（默认 30）。
+func effectiveSnoozeMinutes() int {
+	c := config.Get()
+	if c == nil || c.UpdateSnoozeMinutesEff <= 0 {
+		return 30
+	}
+	return c.UpdateSnoozeMinutesEff
+}
+
+// autoUpdateEnabled 返回是否开启自动更新（CC_UPDATE_DISABLE 优先）。
+func autoUpdateEnabled() bool {
+	if cfg.disabled {
+		return false
+	}
+	c := config.Get()
+	return c != nil && c.AutoUpdate
+}
+
+// ── 持久化状态：<CCP_ROOT>/update-state.json（记录已自动更新到的版本，供重启后提示一次） ──
+
+const stateFileName = "update-state.json"
+
+type persistedState struct {
+	AutoUpdatedVersion string `json:"autoUpdatedVersion,omitempty"`
+	AutoUpdatedAt      int64  `json:"autoUpdatedAt,omitempty"`
+}
+
+func stateFilePath() string { return filepath.Join(config.RootDir(), stateFileName) }
+
+// loadPersistedState 启动时读取 update-state.json；不存在/损坏忽略。
+func loadPersistedState() {
+	b, err := os.ReadFile(stateFilePath())
+	if err != nil {
+		return
+	}
+	var st persistedState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return
+	}
+	mu.Lock()
+	autoStateVersion = st.AutoUpdatedVersion
+	autoStateAt = st.AutoUpdatedAt
+	mu.Unlock()
+}
+
+// persistStateLocked 持 mu 时调用：原子写 update-state.json（tmp + rename）；错误只记告警。
+func persistStateLocked() {
+	st := persistedState{AutoUpdatedVersion: autoStateVersion, AutoUpdatedAt: autoStateAt}
+	body, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	body = append(body, '\n')
+	path := stateFilePath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0644); err != nil {
+		logging.Log("warn", "Failed to persist update state", map[string]any{"error": err.Error()})
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		logging.Log("warn", "Failed to persist update state", map[string]any{"error": err.Error()})
+	}
+}
+
+// setAutoState 记录已自动更新的版本与时间并持久化。
+func setAutoState(version string, at int64) {
+	mu.Lock()
+	autoStateVersion = version
+	autoStateAt = at
+	persistStateLocked()
+	mu.Unlock()
+}
+
+// getAutoState 读取当前持久化的「已自动更新」标记。
+func getAutoState() (string, int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	return autoStateVersion, autoStateAt
+}
+
+// AckAutoUpdate 清除「已自动更新」提示标记（用户点「知道了」后调用）。
+func AckAutoUpdate() {
+	mu.Lock()
+	if autoStateVersion != "" || autoStateAt != 0 {
+		autoStateVersion = ""
+		autoStateAt = 0
+		persistStateLocked()
+	}
+	mu.Unlock()
 }
 
 // cleanupLeftovers 删除上次更新留下的 <exe>.old / <exe>.new。
@@ -186,21 +343,71 @@ func cleanupLeftovers() {
 }
 
 // GetInfo 返回最近一次检查结果；force=true 或从未检查过时同步执行一次检查。
+// 检查之后会尝试自动更新（开启 autoUpdate 且存在可应用的新版本时）。
 func GetInfo(force bool) Info {
 	mu.Lock()
 	neverChecked := info.CheckedAt == 0
 	mu.Unlock()
 	if force || (neverChecked && !cfg.disabled) {
 		Check(force)
+		maybeAutoApply()
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	out := info
+	out.CheckIntervalMs = effectiveIntervalMs()
+	out.AutoUpdate = autoUpdateEnabled()
+	out.SnoozeMinutes = effectiveSnoozeMinutes()
+	if autoStateVersion != "" {
+		out.AutoUpdated = &AutoUpdated{Version: autoStateVersion, At: autoStateAt}
+	}
 	if cfg.disabled {
 		out.Disabled = true
 		out.CanApply = false
+		out.AutoUpdate = false
 	}
 	return out
+}
+
+// Reconfigure 在配置热更新（autoUpdate / update* 字段）后调用：唤醒调度器重新计算间隔，并尝试自动更新。
+func Reconfigure() {
+	mu.Lock()
+	disabled := cfg.disabled
+	wake := wakeCh
+	mu.Unlock()
+	if disabled {
+		return
+	}
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	maybeAutoApply()
+}
+
+// maybeAutoApply 在开启自动更新且发现可应用的新版本时自动开始更新（同一版本不重复应用）。
+func maybeAutoApply() {
+	if !autoUpdateEnabled() {
+		return
+	}
+	mu.Lock()
+	if cfg.disabled || applying || !info.UpdateAvailable || !info.CanApply || info.LatestVersion == "" {
+		mu.Unlock()
+		return
+	}
+	target := info.LatestVersion
+	if autoStateVersion != "" && compareVersion(target, autoStateVersion) <= 0 {
+		mu.Unlock()
+		return
+	}
+	mu.Unlock()
+	if err := startApply(true); err != nil {
+		logging.Log("warn", "Auto update skipped", map[string]any{"version": target, "error": err.Error()})
+	} else {
+		logging.Log("info", "Auto update started", map[string]any{"version": target})
+	}
 }
 
 // Status 返回当前自更新进度。
@@ -310,7 +517,10 @@ func fetchLatest() (*releaseResp, error) {
 }
 
 // Apply 启动自更新（下载 → 校验 → 替换 → 重启），只在后台执行一次。
-func Apply() error {
+func Apply() error { return startApply(false) }
+
+// startApply 是 Apply / 自动更新的公共入口；auto 表示是否由自动更新触发（会写入 update-state.json）。
+func startApply(auto bool) error {
 	mu.Lock()
 	neverChecked := info.CheckedAt == 0
 	mu.Unlock()
@@ -339,9 +549,9 @@ func Apply() error {
 		return err
 	}
 	applying = true
-	status = Status{Phase: "downloading", Total: info.AssetSize, TargetVersion: info.LatestVersion}
+	status = Status{Phase: "downloading", Total: info.AssetSize, TargetVersion: info.LatestVersion, Auto: auto}
 	target := info.LatestVersion
-	go runApply(target)
+	go runApply(target, auto)
 	return nil
 }
 
@@ -367,7 +577,7 @@ func failUpdate(msg string) {
 	logging.Log("warn", "Self update failed", map[string]any{"error": msg})
 }
 
-func runApply(target string) {
+func runApply(target string, auto bool) {
 	exe, err := executablePath()
 	if err != nil {
 		failUpdate("无法定位当前可执行文件：" + err.Error())
@@ -443,6 +653,12 @@ func runApply(target string) {
 		}
 		return
 	}
+	// 替换成功后记录「已自动更新」标记（持久化到 update-state.json），供重启后的新进程提示用户；
+	// 重启成功后不清除（新进程 Init 时读取）。
+	prevVer, prevAt := getAutoState()
+	if auto {
+		setAutoState(target, time.Now().UnixMilli())
+	}
 	if cfg.noRestart {
 		mu.Lock()
 		applying = false
@@ -461,6 +677,9 @@ func runApply(target string) {
 	}
 	if err := spawnRestarted(exe); err != nil {
 		restoreBinary(exe, oldPath)
+		if auto {
+			setAutoState(prevVer, prevAt)
+		}
 		failUpdate("启动新版本失败：" + err.Error())
 		return
 	}

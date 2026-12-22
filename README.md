@@ -126,6 +126,9 @@ ccp-console/
 | `requestLogMaxCount` | `CC_REQUEST_LOG_MAX_COUNT` | `2000` | 请求记录（SQLite `requests.db`）最多保留条数，超出淘汰最旧；`0` = 不限（在「设置 → 请求记录」中配置，热生效） |
 | `requestLogMaxMb` | `CC_REQUEST_LOG_MAX_MB` | `64` | 数据库最大占用 MB，超出按最旧记录淘汰直到不超过上限；`0` = 不限 |
 | `requestLogBodyMaxKb` | `CC_REQUEST_LOG_BODY_MAX_KB` | `64` | 单条请求体 / 响应体各自最多捕获 KB（1–1024），超出截断并标记 `*Truncated` |
+| `updateCheckIntervalHours` | `CC_UPDATE_CHECK_INTERVAL_HOURS` | `6` | 后台检查更新间隔（小时，0–720）；`0` = 关闭后台检查（仍可手动检查）；旧环境变量 `CC_UPDATE_INTERVAL_MS` 仍优先 |
+| `autoUpdate` | `CC_AUTO_UPDATE` | `false` | 自动更新开关：后台检查发现新版本且可应用时自动下载、校验、替换并重启 |
+| `updateSnoozeMinutes` | `CC_UPDATE_SNOOZE_MINUTES` | `30` | 更新弹窗「稍后提醒」的延后分钟数（1–10080） |
 
 环境变量永远优先于 config.json；被环境变量覆写的字段在 UI 里置灰只读。
 
@@ -145,7 +148,7 @@ ccp-console/
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
-- `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）
+- `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply` · `POST /admin/api/update/ack`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error；`auto` 标记是否由自动更新触发）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）。`GET /admin/api/update` 另返回后台策略与提示标记：`checkIntervalMs`（生效的后台检查间隔，`0` = 已关闭）、`autoUpdate`（是否开启自动更新，`CC_UPDATE_DISABLE` 时为 `false`）、`snoozeMinutes`（「稍后提醒」分钟数）、`autoUpdated{version,at}`（已自动更新待提示，仅存在时返回）；`POST /admin/api/update/ack` 清除 `autoUpdated` 提示标记（写回 `update-state.json`）并返回 `{ok:true}`
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
 
@@ -237,12 +240,19 @@ ccp-console/
 - 更新后服务会重启；控制台会话保存在内存中，需要重新登录（`adminToken` 不变）。
 - 校验失败或资产缺失会保留旧二进制并返回错误，不会覆盖；GitHub API 不可达时只记录检查错误，不影响代理运行。
 
+### 后台检查间隔与自动更新
+
+- **后台检查间隔**由配置项 `updateCheckIntervalHours`（默认 6 小时，`0` = 关闭后台检查，仍可在「配置 · 版本与更新」手动检查）控制，修改后热生效。旧环境变量 `CC_UPDATE_INTERVAL_MS`（毫秒）仍兼容：非空且可解析为非负整数时优先于配置项（`0` = 关闭）；空字符串视为未设置，回落到配置。
+- **自动更新**（配置项 `autoUpdate`，默认关；也可用 `CC_AUTO_UPDATE=1` 开启）：开启后，后台检查发现新版本且可应用时自动执行与手动更新相同的流程（下载 → SHA-256 校验 → 替换可执行文件 → 重启）；通过配置开启后立即对已发现的新版本生效。同一版本不会重复自动应用。
+- **持久化标记**：自动更新替换成功后写入 `<CCP_ROOT>/update-state.json`（`{"autoUpdatedVersion":"x.y.z","autoUpdatedAt":<毫秒时间戳>}`，先写 `.tmp` 再重命名）。重启后的新进程（或下次登录）据此弹出「已自动更新至 vX」提示；每个版本只提示一次——点「知道了」会调用 `POST /admin/api/update/ack` 清除标记，点「稍后提醒」则按 `updateSnoozeMinutes`（默认 30 分钟）延后再次弹出。更新弹窗统一为「稍后提醒」与「知道了」两个按钮。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `CC_UPDATE_DISABLE` | — | 设为 `1` 时关闭更新检查与自更新（界面只显示禁用提示） |
 | `CC_UPDATE_REPO` | `jgc9527/commandcode-proxy` | GitHub 仓库（owner/name） |
 | `CC_UPDATE_API_BASE` | `https://api.github.com` | GitHub API 基址（测试/镜像） |
-| `CC_UPDATE_INTERVAL_MS` | `21600000`（6h） | 后台检查间隔；`0` = 只在打开页面 / 手动检查时检查 |
+| `CC_UPDATE_INTERVAL_MS` | — | 旧版后台检查间隔（毫秒）；非空且为合法非负整数时优先于配置项 `updateCheckIntervalHours`；`0` = 只在打开页面 / 手动检查时检查 |
+| `CC_UPDATE_INITIAL_DELAY_MS` | `8000` | 首次后台检查的延迟（毫秒），测试用 |
 | `CC_UPDATE_NO_RESTART` | — | 测试用：只下载/校验/替换，不重启 |
 | `CCP_UPDATE_RESTART_MODE` | 自动检测 | `systemd` = 退出非零码交由 systemd 重启（安装脚本写入 unit）；`spawn` = 自行拉起新进程；未设置时检测到 `INVOCATION_ID` 即按 `systemd` 处理 |
 

@@ -18,11 +18,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.5.3"
+const AppVersion = "2.6.0"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -35,62 +36,67 @@ type DeviceProfile struct {
 
 // Config 是生效配置 + 派生值。JSON tag 与 config.json 键一致。
 type Config struct {
-	Port                   int               `json:"port"`
-	Host                   string            `json:"host"`
-	APIBase                string            `json:"apiBase"`
-	ProjectSlug            string            `json:"projectSlug"`
-	APIKey                 string            `json:"apiKey"`
-	LogFile                string            `json:"logFile"`
-	LogLevel               string            `json:"logLevel"`
-	ZDR                    bool              `json:"zdr"`
-	UpstreamProxy          string            `json:"upstreamProxy"`
-	FingerprintSalt        string            `json:"fingerprintSalt"`
-	DeviceProjectDir       string            `json:"deviceProjectDir"`
-	CliMode                string            `json:"cliMode"`
-	CliSessionMode         string            `json:"cliSessionMode"`
-	EmptySystemPlaceholder bool              `json:"emptySystemPlaceholder"`
-	WebSearch              bool              `json:"webSearch"`
-	UseProviderModels      bool              `json:"useProviderModels"`
-	ModelRefreshIntervalMs int               `json:"modelRefreshIntervalMs"`
-	ModelPlanFilter        bool              `json:"modelPlanFilter"`
-	ModelPlanOverride      string            `json:"modelPlanOverride"`
-	ModelPlanOverrides     map[string]string `json:"modelPlanOverrides"`
-	RequireAccessKey       bool              `json:"requireAccessKey"`
-	WebSearchTimeoutMs     int               `json:"webSearchTimeoutMs"`
-	StreamIdleMs           int               `json:"streamIdleMs"`
-	NonstreamIdleMs        int               `json:"nonstreamIdleMs"`
-	FirstTokenTimeoutMs    int               `json:"firstTokenTimeoutMs"`
-	UpstreamRetryMax       int               `json:"upstreamRetryMax"`
-	UpstreamRetryBaseMs    int               `json:"upstreamRetryBaseMs"`
-	MaxInflight            int               `json:"maxInflight"`
-	ClientDrainTimeoutMs   int               `json:"clientDrainTimeoutMs"`
-	MaxBodyMb              int               `json:"maxBodyMb"`
-	MaxToolImageMb         float64           `json:"maxToolImageMb"`
-	KeepaliveTimeoutMs     int               `json:"keepaliveTimeoutMs"`
-	CliVersion             string            `json:"cliVersion"`
-	CliVersionRefreshMs    int               `json:"cliVersionRefreshMs"`
-	CliVersionUrl          string            `json:"cliVersionUrl"`
-	RequestLogMaxCount     int               `json:"requestLogMaxCount"`
-	RequestLogMaxMb        int               `json:"requestLogMaxMb"`
-	RequestLogBodyMaxKb    int               `json:"requestLogBodyMaxKb"`
-	AdminToken             string            `json:"adminToken"`
+	Port                     int               `json:"port"`
+	Host                     string            `json:"host"`
+	APIBase                  string            `json:"apiBase"`
+	ProjectSlug              string            `json:"projectSlug"`
+	APIKey                   string            `json:"apiKey"`
+	LogFile                  string            `json:"logFile"`
+	LogLevel                 string            `json:"logLevel"`
+	ZDR                      bool              `json:"zdr"`
+	UpstreamProxy            string            `json:"upstreamProxy"`
+	FingerprintSalt          string            `json:"fingerprintSalt"`
+	DeviceProjectDir         string            `json:"deviceProjectDir"`
+	CliMode                  string            `json:"cliMode"`
+	CliSessionMode           string            `json:"cliSessionMode"`
+	EmptySystemPlaceholder   bool              `json:"emptySystemPlaceholder"`
+	WebSearch                bool              `json:"webSearch"`
+	UseProviderModels        bool              `json:"useProviderModels"`
+	ModelRefreshIntervalMs   int               `json:"modelRefreshIntervalMs"`
+	ModelPlanFilter          bool              `json:"modelPlanFilter"`
+	ModelPlanOverride        string            `json:"modelPlanOverride"`
+	ModelPlanOverrides       map[string]string `json:"modelPlanOverrides"`
+	RequireAccessKey         bool              `json:"requireAccessKey"`
+	WebSearchTimeoutMs       int               `json:"webSearchTimeoutMs"`
+	StreamIdleMs             int               `json:"streamIdleMs"`
+	NonstreamIdleMs          int               `json:"nonstreamIdleMs"`
+	FirstTokenTimeoutMs      int               `json:"firstTokenTimeoutMs"`
+	UpstreamRetryMax         int               `json:"upstreamRetryMax"`
+	UpstreamRetryBaseMs      int               `json:"upstreamRetryBaseMs"`
+	MaxInflight              int               `json:"maxInflight"`
+	ClientDrainTimeoutMs     int               `json:"clientDrainTimeoutMs"`
+	MaxBodyMb                int               `json:"maxBodyMb"`
+	MaxToolImageMb           float64           `json:"maxToolImageMb"`
+	KeepaliveTimeoutMs       int               `json:"keepaliveTimeoutMs"`
+	CliVersion               string            `json:"cliVersion"`
+	CliVersionRefreshMs      int               `json:"cliVersionRefreshMs"`
+	CliVersionUrl            string            `json:"cliVersionUrl"`
+	RequestLogMaxCount       int               `json:"requestLogMaxCount"`
+	RequestLogMaxMb          int               `json:"requestLogMaxMb"`
+	RequestLogBodyMaxKb      int               `json:"requestLogBodyMaxKb"`
+	UpdateCheckIntervalHours int               `json:"updateCheckIntervalHours"`
+	AutoUpdate               bool              `json:"autoUpdate"`
+	UpdateSnoozeMinutes      int               `json:"updateSnoozeMinutes"`
+	AdminToken               string            `json:"adminToken"`
 
 	// 派生值（不来自文件）
-	MaxBodySize            int64         `json:"-"`
-	StreamIdleTimeoutMs    int           `json:"-"`
-	NonstreamIdleTimeoutMs int           `json:"-"`
-	FirstTokenTimeoutEff   int           `json:"-"`
-	UpstreamRetryMaxEff    int           `json:"-"`
-	UpstreamRetryBaseMsEff int           `json:"-"`
-	MaxInflightEff         int           `json:"-"`
-	ClientDrainTimeoutEff  int           `json:"-"`
-	WebSearchTimeoutEff    int           `json:"-"`
-	MaxToolImageBytes      int           `json:"-"`
-	KeepaliveTimeoutEff    int           `json:"-"`
-	CliVersionPin          string        `json:"-"`
-	CliVersionRefreshEff   int           `json:"-"`
-	CliVersionUrls         []string      `json:"-"`
-	DeviceProfile          DeviceProfile `json:"-"`
+	MaxBodySize              int64         `json:"-"`
+	StreamIdleTimeoutMs      int           `json:"-"`
+	NonstreamIdleTimeoutMs   int           `json:"-"`
+	FirstTokenTimeoutEff     int           `json:"-"`
+	UpstreamRetryMaxEff      int           `json:"-"`
+	UpstreamRetryBaseMsEff   int           `json:"-"`
+	MaxInflightEff           int           `json:"-"`
+	ClientDrainTimeoutEff    int           `json:"-"`
+	WebSearchTimeoutEff      int           `json:"-"`
+	MaxToolImageBytes        int           `json:"-"`
+	KeepaliveTimeoutEff      int           `json:"-"`
+	CliVersionPin            string        `json:"-"`
+	CliVersionRefreshEff     int           `json:"-"`
+	CliVersionUrls           []string      `json:"-"`
+	DeviceProfile            DeviceProfile `json:"-"`
+	UpdateCheckIntervalMsEff int64         `json:"-"`
+	UpdateSnoozeMinutesEff   int           `json:"-"`
 }
 
 var defaultKeys = []string{
@@ -101,7 +107,8 @@ var defaultKeys = []string{
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "firstTokenTimeoutMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
 	"maxToolImageMb", "keepaliveTimeoutMs", "cliVersion", "cliVersionRefreshMs",
-	"cliVersionUrl", "requestLogMaxCount", "requestLogMaxMb", "requestLogBodyMaxKb", "adminToken",
+	"cliVersionUrl", "requestLogMaxCount", "requestLogMaxMb", "requestLogBodyMaxKb",
+	"updateCheckIntervalHours", "autoUpdate", "updateSnoozeMinutes", "adminToken",
 }
 
 // envSpec：key → 环境变量名 + 解析器。
@@ -126,41 +133,44 @@ func parseEnvFloat(v string) (any, bool) {
 }
 
 var envMap = map[string]envSpec{
-	"port":                   {"PORT", parseEnvInt},
-	"host":                   {"HOST", func(v string) (any, bool) { return v, true }},
-	"apiBase":                {"CC_API_BASE", func(v string) (any, bool) { return v, true }},
-	"projectSlug":            {"PROJECT_SLUG", func(v string) (any, bool) { return v, true }},
-	"logFile":                {"LOG_FILE", func(v string) (any, bool) { return v, true }},
-	"useProviderModels":      {"CC_USE_PROVIDER_MODELS", func(v string) (any, bool) { return v != "false", true }},
-	"modelPlanFilter":        {"CC_MODEL_PLAN_FILTER", func(v string) (any, bool) { return v == "1" || v == "true", true }},
-	"modelPlanOverride":      {"CC_MODEL_PLAN_OVERRIDE", func(v string) (any, bool) { return v, true }},
-	"requireAccessKey":       {"CC_REQUIRE_ACCESS_KEY", func(v string) (any, bool) { return v == "1" || v == "true", true }},
-	"zdr":                    {"CMD_ZDR", func(v string) (any, bool) { return v == "1", true }},
-	"fingerprintSalt":        {"CC_FINGERPRINT_SALT", func(v string) (any, bool) { return v, true }},
-	"deviceProjectDir":       {"CC_DEVICE_PROJECT_DIR", func(v string) (any, bool) { return v, true }},
-	"cliMode":                {"CC_CLI_MODE", func(v string) (any, bool) { return v, true }},
-	"cliSessionMode":         {"CC_CLI_SESSION_MODE", func(v string) (any, bool) { return v, true }},
-	"emptySystemPlaceholder": {"CC_EMPTY_SYSTEM_PLACEHOLDER", func(v string) (any, bool) { return v != "false", true }},
-	"upstreamProxy":          {"CC_UPSTREAM_PROXY", func(v string) (any, bool) { return v, true }},
-	"webSearch":              {"CC_WEB_SEARCH", func(v string) (any, bool) { return v == "1", true }},
-	"webSearchTimeoutMs":     {"CC_WEB_SEARCH_TIMEOUT_MS", parseEnvInt},
-	"streamIdleMs":           {"CC_STREAM_IDLE_MS", parseEnvInt},
-	"nonstreamIdleMs":        {"CC_NONSTREAM_IDLE_MS", parseEnvInt},
-	"firstTokenTimeoutMs":    {"CC_FIRST_TOKEN_TIMEOUT_MS", parseEnvInt},
-	"upstreamRetryMax":       {"CC_UPSTREAM_RETRY_MAX", parseEnvInt},
-	"upstreamRetryBaseMs":    {"CC_UPSTREAM_RETRY_BASE_MS", parseEnvInt},
-	"maxInflight":            {"CC_MAX_INFLIGHT", parseEnvInt},
-	"clientDrainTimeoutMs":   {"CC_CLIENT_DRAIN_TIMEOUT_MS", parseEnvInt},
-	"maxBodyMb":              {"CC_MAX_BODY_MB", parseEnvInt},
-	"maxToolImageMb":         {"CC_MAX_TOOL_IMAGE_MB", parseEnvFloat},
-	"keepaliveTimeoutMs":     {"CC_KEEPALIVE_TIMEOUT_MS", parseEnvInt},
-	"cliVersion":             {"CC_VERSION", func(v string) (any, bool) { return v, true }},
-	"cliVersionRefreshMs":    {"CC_VERSION_REFRESH_MS", parseEnvInt},
-	"cliVersionUrl":          {"CC_VERSION_URL", func(v string) (any, bool) { return v, true }},
-	"requestLogMaxCount":     {"CC_REQUEST_LOG_MAX_COUNT", parseEnvInt},
-	"requestLogMaxMb":        {"CC_REQUEST_LOG_MAX_MB", parseEnvInt},
-	"requestLogBodyMaxKb":    {"CC_REQUEST_LOG_BODY_MAX_KB", parseEnvInt},
-	"adminToken":             {"CC_ADMIN_TOKEN", func(v string) (any, bool) { return v, true }},
+	"port":                     {"PORT", parseEnvInt},
+	"host":                     {"HOST", func(v string) (any, bool) { return v, true }},
+	"apiBase":                  {"CC_API_BASE", func(v string) (any, bool) { return v, true }},
+	"projectSlug":              {"PROJECT_SLUG", func(v string) (any, bool) { return v, true }},
+	"logFile":                  {"LOG_FILE", func(v string) (any, bool) { return v, true }},
+	"useProviderModels":        {"CC_USE_PROVIDER_MODELS", func(v string) (any, bool) { return v != "false", true }},
+	"modelPlanFilter":          {"CC_MODEL_PLAN_FILTER", func(v string) (any, bool) { return v == "1" || v == "true", true }},
+	"modelPlanOverride":        {"CC_MODEL_PLAN_OVERRIDE", func(v string) (any, bool) { return v, true }},
+	"requireAccessKey":         {"CC_REQUIRE_ACCESS_KEY", func(v string) (any, bool) { return v == "1" || v == "true", true }},
+	"zdr":                      {"CMD_ZDR", func(v string) (any, bool) { return v == "1", true }},
+	"fingerprintSalt":          {"CC_FINGERPRINT_SALT", func(v string) (any, bool) { return v, true }},
+	"deviceProjectDir":         {"CC_DEVICE_PROJECT_DIR", func(v string) (any, bool) { return v, true }},
+	"cliMode":                  {"CC_CLI_MODE", func(v string) (any, bool) { return v, true }},
+	"cliSessionMode":           {"CC_CLI_SESSION_MODE", func(v string) (any, bool) { return v, true }},
+	"emptySystemPlaceholder":   {"CC_EMPTY_SYSTEM_PLACEHOLDER", func(v string) (any, bool) { return v != "false", true }},
+	"upstreamProxy":            {"CC_UPSTREAM_PROXY", func(v string) (any, bool) { return v, true }},
+	"webSearch":                {"CC_WEB_SEARCH", func(v string) (any, bool) { return v == "1", true }},
+	"webSearchTimeoutMs":       {"CC_WEB_SEARCH_TIMEOUT_MS", parseEnvInt},
+	"streamIdleMs":             {"CC_STREAM_IDLE_MS", parseEnvInt},
+	"nonstreamIdleMs":          {"CC_NONSTREAM_IDLE_MS", parseEnvInt},
+	"firstTokenTimeoutMs":      {"CC_FIRST_TOKEN_TIMEOUT_MS", parseEnvInt},
+	"upstreamRetryMax":         {"CC_UPSTREAM_RETRY_MAX", parseEnvInt},
+	"upstreamRetryBaseMs":      {"CC_UPSTREAM_RETRY_BASE_MS", parseEnvInt},
+	"maxInflight":              {"CC_MAX_INFLIGHT", parseEnvInt},
+	"clientDrainTimeoutMs":     {"CC_CLIENT_DRAIN_TIMEOUT_MS", parseEnvInt},
+	"maxBodyMb":                {"CC_MAX_BODY_MB", parseEnvInt},
+	"maxToolImageMb":           {"CC_MAX_TOOL_IMAGE_MB", parseEnvFloat},
+	"keepaliveTimeoutMs":       {"CC_KEEPALIVE_TIMEOUT_MS", parseEnvInt},
+	"cliVersion":               {"CC_VERSION", func(v string) (any, bool) { return v, true }},
+	"cliVersionRefreshMs":      {"CC_VERSION_REFRESH_MS", parseEnvInt},
+	"cliVersionUrl":            {"CC_VERSION_URL", func(v string) (any, bool) { return v, true }},
+	"requestLogMaxCount":       {"CC_REQUEST_LOG_MAX_COUNT", parseEnvInt},
+	"requestLogMaxMb":          {"CC_REQUEST_LOG_MAX_MB", parseEnvInt},
+	"requestLogBodyMaxKb":      {"CC_REQUEST_LOG_BODY_MAX_KB", parseEnvInt},
+	"updateCheckIntervalHours": {"CC_UPDATE_CHECK_INTERVAL_HOURS", parseEnvInt},
+	"autoUpdate":               {"CC_AUTO_UPDATE", func(v string) (any, bool) { return v == "1" || v == "true", true }},
+	"updateSnoozeMinutes":      {"CC_UPDATE_SNOOZE_MINUTES", parseEnvInt},
+	"adminToken":               {"CC_ADMIN_TOKEN", func(v string) (any, bool) { return v, true }},
 }
 
 var (
@@ -204,33 +214,36 @@ func StartedAt() int64 { return startedAt }
 
 func defaultConfig() *Config {
 	return &Config{
-		Port:                   3000,
-		Host:                   "0.0.0.0",
-		APIBase:                "https://api.commandcode.ai",
-		ProjectSlug:            "cc-proxy",
-		LogLevel:               "info",
-		CliMode:                "agent",
-		CliSessionMode:         "interactive",
-		EmptySystemPlaceholder: true,
-		UseProviderModels:      true,
-		ModelRefreshIntervalMs: 5 * 60 * 1000,
-		ModelPlanFilter:        false,
-		ModelPlanOverride:      "",
-		ModelPlanOverrides:     map[string]string{},
-		RequireAccessKey:       false,
-		WebSearchTimeoutMs:     8000,
-		StreamIdleMs:           30000,
-		NonstreamIdleMs:        90000,
-		FirstTokenTimeoutMs:    300000,
-		UpstreamRetryMax:       2,
-		UpstreamRetryBaseMs:    400,
-		MaxBodyMb:              100,
-		MaxToolImageMb:         6,
-		KeepaliveTimeoutMs:     65000,
-		CliVersionRefreshMs:    24 * 60 * 60 * 1000,
-		RequestLogMaxCount:     2000,
-		RequestLogMaxMb:        64,
-		RequestLogBodyMaxKb:    64,
+		Port:                     3000,
+		Host:                     "0.0.0.0",
+		APIBase:                  "https://api.commandcode.ai",
+		ProjectSlug:              "cc-proxy",
+		LogLevel:                 "info",
+		CliMode:                  "agent",
+		CliSessionMode:           "interactive",
+		EmptySystemPlaceholder:   true,
+		UseProviderModels:        true,
+		ModelRefreshIntervalMs:   5 * 60 * 1000,
+		ModelPlanFilter:          false,
+		ModelPlanOverride:        "",
+		ModelPlanOverrides:       map[string]string{},
+		RequireAccessKey:         false,
+		WebSearchTimeoutMs:       8000,
+		StreamIdleMs:             30000,
+		NonstreamIdleMs:          90000,
+		FirstTokenTimeoutMs:      300000,
+		UpstreamRetryMax:         2,
+		UpstreamRetryBaseMs:      400,
+		MaxBodyMb:                100,
+		MaxToolImageMb:           6,
+		KeepaliveTimeoutMs:       65000,
+		CliVersionRefreshMs:      24 * 60 * 60 * 1000,
+		RequestLogMaxCount:       2000,
+		RequestLogMaxMb:          64,
+		RequestLogBodyMaxKb:      64,
+		UpdateCheckIntervalHours: 6,
+		AutoUpdate:               false,
+		UpdateSnoozeMinutes:      30,
 	}
 }
 
@@ -490,6 +503,21 @@ func setField(cfg *Config, key string, v any) bool {
 			cfg.RequestLogBodyMaxKb = n
 			return true
 		}
+	case "updateCheckIntervalHours":
+		if n, ok := toInt(v); ok {
+			cfg.UpdateCheckIntervalHours = n
+			return true
+		}
+	case "autoUpdate":
+		if b, ok := toBool(v); ok {
+			cfg.AutoUpdate = b
+			return true
+		}
+	case "updateSnoozeMinutes":
+		if n, ok := toInt(v); ok {
+			cfg.UpdateSnoozeMinutes = n
+			return true
+		}
 	case "adminToken":
 		cfg.AdminToken = toStr(v)
 		return true
@@ -579,6 +607,12 @@ func fieldValue(cfg *Config, key string) any {
 		return cfg.RequestLogMaxMb
 	case "requestLogBodyMaxKb":
 		return cfg.RequestLogBodyMaxKb
+	case "updateCheckIntervalHours":
+		return cfg.UpdateCheckIntervalHours
+	case "autoUpdate":
+		return cfg.AutoUpdate
+	case "updateSnoozeMinutes":
+		return cfg.UpdateSnoozeMinutes
 	case "adminToken":
 		return cfg.AdminToken
 	}
@@ -706,6 +740,9 @@ func applyRuntime(cfg *Config) {
 		cfg.MaxToolImageBytes = 0
 	}
 	cfg.KeepaliveTimeoutEff = positiveInt(cfg.KeepaliveTimeoutMs, 65000)
+	hours := nonNegativeInt(cfg.UpdateCheckIntervalHours, 6)
+	cfg.UpdateCheckIntervalMsEff = int64(hours) * int64(time.Hour/time.Millisecond)
+	cfg.UpdateSnoozeMinutesEff = positiveInt(cfg.UpdateSnoozeMinutes, 30)
 	cfg.CliVersionPin = strings.TrimSpace(cfg.CliVersion)
 	cfg.CliVersionRefreshEff = nonNegativeInt(cfg.CliVersionRefreshMs, 24*60*60*1000)
 	custom := strings.TrimSpace(cfg.CliVersionUrl)
@@ -789,45 +826,48 @@ type fieldRule struct {
 }
 
 var fieldRules = map[string]fieldRule{
-	"port":                   {kind: "int", min: 1, max: 65535, hasMin: true, hasMax: true},
-	"host":                   {kind: "string", restart: true},
-	"apiBase":                {kind: "url"},
-	"projectSlug":            {kind: "string"},
-	"apiKey":                 {kind: "secret"},
-	"logFile":                {kind: "string"},
-	"logLevel":               {kind: "enum", values: []string{"debug", "info", "warn", "error"}},
-	"zdr":                    {kind: "bool"},
-	"upstreamProxy":          {kind: "proxyUrl"},
-	"fingerprintSalt":        {kind: "string"},
-	"deviceProjectDir":       {kind: "string"},
-	"cliMode":                {kind: "enum", values: []string{"agent", "learning", "custom-agent", "custom-agent-create", "title-gen", "tool-desc", "compact", "vision"}},
-	"cliSessionMode":         {kind: "enum", values: []string{"interactive", "non-interactive"}},
-	"emptySystemPlaceholder": {kind: "bool"},
-	"webSearch":              {kind: "bool"},
-	"useProviderModels":      {kind: "bool"},
-	"modelRefreshIntervalMs": {kind: "int", min: 0, hasMin: true},
-	"modelPlanFilter":        {kind: "bool"},
-	"modelPlanOverride":      {kind: "enum", values: []string{"", "go", "goat", "pro", "provider", "max"}},
-	"modelPlanOverrides":     {kind: "planOverrides"},
-	"requireAccessKey":       {kind: "bool"},
-	"webSearchTimeoutMs":     {kind: "int", min: 1, hasMin: true},
-	"streamIdleMs":           {kind: "int", min: 1, hasMin: true},
-	"nonstreamIdleMs":        {kind: "int", min: 1, hasMin: true},
-	"firstTokenTimeoutMs":    {kind: "int", min: 1, hasMin: true},
-	"upstreamRetryMax":       {kind: "int", min: 0, hasMin: true},
-	"upstreamRetryBaseMs":    {kind: "int", min: 1, hasMin: true},
-	"maxInflight":            {kind: "int", min: 0, hasMin: true},
-	"clientDrainTimeoutMs":   {kind: "int", min: 0, hasMin: true},
-	"maxBodyMb":              {kind: "int", min: 1, hasMin: true},
-	"maxToolImageMb":         {kind: "number", min: 0, hasMin: true},
-	"keepaliveTimeoutMs":     {kind: "int", min: 1, hasMin: true},
-	"cliVersion":             {kind: "string"},
-	"cliVersionRefreshMs":    {kind: "int", min: 0, hasMin: true},
-	"cliVersionUrl":          {kind: "string"},
-	"requestLogMaxCount":     {kind: "int", min: 0, max: 100000000, hasMin: true, hasMax: true},
-	"requestLogMaxMb":        {kind: "int", min: 0, max: 1048576, hasMin: true, hasMax: true},
-	"requestLogBodyMaxKb":    {kind: "int", min: 1, max: 1024, hasMin: true, hasMax: true},
-	"adminToken":             {kind: "adminToken"},
+	"port":                     {kind: "int", min: 1, max: 65535, hasMin: true, hasMax: true},
+	"host":                     {kind: "string", restart: true},
+	"apiBase":                  {kind: "url"},
+	"projectSlug":              {kind: "string"},
+	"apiKey":                   {kind: "secret"},
+	"logFile":                  {kind: "string"},
+	"logLevel":                 {kind: "enum", values: []string{"debug", "info", "warn", "error"}},
+	"zdr":                      {kind: "bool"},
+	"upstreamProxy":            {kind: "proxyUrl"},
+	"fingerprintSalt":          {kind: "string"},
+	"deviceProjectDir":         {kind: "string"},
+	"cliMode":                  {kind: "enum", values: []string{"agent", "learning", "custom-agent", "custom-agent-create", "title-gen", "tool-desc", "compact", "vision"}},
+	"cliSessionMode":           {kind: "enum", values: []string{"interactive", "non-interactive"}},
+	"emptySystemPlaceholder":   {kind: "bool"},
+	"webSearch":                {kind: "bool"},
+	"useProviderModels":        {kind: "bool"},
+	"modelRefreshIntervalMs":   {kind: "int", min: 0, hasMin: true},
+	"modelPlanFilter":          {kind: "bool"},
+	"modelPlanOverride":        {kind: "enum", values: []string{"", "go", "goat", "pro", "provider", "max"}},
+	"modelPlanOverrides":       {kind: "planOverrides"},
+	"requireAccessKey":         {kind: "bool"},
+	"webSearchTimeoutMs":       {kind: "int", min: 1, hasMin: true},
+	"streamIdleMs":             {kind: "int", min: 1, hasMin: true},
+	"nonstreamIdleMs":          {kind: "int", min: 1, hasMin: true},
+	"firstTokenTimeoutMs":      {kind: "int", min: 1, hasMin: true},
+	"upstreamRetryMax":         {kind: "int", min: 0, hasMin: true},
+	"upstreamRetryBaseMs":      {kind: "int", min: 1, hasMin: true},
+	"maxInflight":              {kind: "int", min: 0, hasMin: true},
+	"clientDrainTimeoutMs":     {kind: "int", min: 0, hasMin: true},
+	"maxBodyMb":                {kind: "int", min: 1, hasMin: true},
+	"maxToolImageMb":           {kind: "number", min: 0, hasMin: true},
+	"keepaliveTimeoutMs":       {kind: "int", min: 1, hasMin: true},
+	"cliVersion":               {kind: "string"},
+	"cliVersionRefreshMs":      {kind: "int", min: 0, hasMin: true},
+	"cliVersionUrl":            {kind: "string"},
+	"requestLogMaxCount":       {kind: "int", min: 0, max: 100000000, hasMin: true, hasMax: true},
+	"requestLogMaxMb":          {kind: "int", min: 0, max: 1048576, hasMin: true, hasMax: true},
+	"requestLogBodyMaxKb":      {kind: "int", min: 1, max: 1024, hasMin: true, hasMax: true},
+	"updateCheckIntervalHours": {kind: "int", min: 0, max: 720, hasMin: true, hasMax: true},
+	"autoUpdate":               {kind: "bool"},
+	"updateSnoozeMinutes":      {kind: "int", min: 1, max: 10080, hasMin: true, hasMax: true},
+	"adminToken":               {kind: "adminToken"},
 }
 
 type validated struct {
