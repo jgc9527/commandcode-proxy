@@ -49,13 +49,23 @@ test('fork: threadId 与 x-session-id 同值', async () => {
   } finally { await s.close(); }
 });
 
-test('fork: session 头非 UUID 时省略 threadId，但 header 原样透传', async () => {
+test('fork: session 头非 UUID 时归一化为 UUID 并下发 threadId', async () => {
   const s = await setup();
   try {
-    // 两个契约不同：
-    //   x-session-id header —— getSessionId 接受任意 >=8 字符，原样发出
-    //   body.threadId       —— 仅当 sessionId 是合法 UUID 时才写（isWireUuid），
-    //                          否则省略该字段，对齐 CLI 的 toWireThreadId
+    const r = await s.proxy.post('/v1/chat/completions', CHAT,
+      { ...AUTH, 'x-session-id': 'not-a-uuid-but-long-enough' });
+    await r.text();
+    const g = s.mock.lastGenerate();
+    assert.match(g.headers['x-session-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      '官方 CLI 只发会话 UUID；非 UUID 的会话键归一化为稳定 UUID');
+    assert.equal(g.body.threadId, g.headers['x-session-id'],
+      'threadId 与 x-session-id 同值（缺 threadId 实测 gpt-6-luna 前两轮 miss）');
+  } finally { await s.close(); }
+});
+
+test('fork: CC_SESSION_UUID_NORMALIZE=false 时 session 头原样透传并省略 threadId', async () => {
+  const s = await setup({ env: { CC_SESSION_UUID_NORMALIZE: 'false' } });
+  try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT,
       { ...AUTH, 'x-session-id': 'not-a-uuid-but-long-enough' });
     await r.text();
@@ -202,7 +212,9 @@ test('fork: chat 无显式会话键时按稳定锚点派生，动态后续 syste
 });
 
 test('fork: chatStableSessionFallback=false 可回滚旧的整段内容哈希回退', async () => {
-  const s = await setup({ env: { CC_CHAT_STABLE_SESSION_FALLBACK: 'false' } });
+  // 同时关掉动态 system 迁移：迁移会先把动态段移出 system，回退派生就看不到它了。
+  // 两个开关都关 = 完整的 v2.6.1 行为。
+  const s = await setup({ env: { CC_CHAT_STABLE_SESSION_FALLBACK: 'false', CC_DYNAMIC_SYSTEM_RELOCATE: 'false' } });
   try {
     const post = async (messages) => {
       const r = await s.proxy.post('/v1/chat/completions', { model: 'm', stream: true, messages }, AUTH);
@@ -214,6 +226,23 @@ test('fork: chatStableSessionFallback=false 可回滚旧的整段内容哈希回
       { role: 'system', content: 'dynamic context' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'continue' }]);
     assert.notEqual(b.headers['x-session-id'], a.headers['x-session-id'],
       '关闭开关时应保持 v2.6.1 的旧派生行为，便于线上灰度回滚');
+  } finally { await s.close(); }
+});
+
+test('fork: 默认开启动态 system 迁移后，追加动态 system 段不再轮换回退 session', async () => {
+  const s = await setup();
+  try {
+    const post = async (messages) => {
+      const r = await s.proxy.post('/v1/chat/completions', { model: 'm', stream: true, messages }, AUTH);
+      await r.text();
+      return s.mock.lastGenerate();
+    };
+    const a = await post([{ role: 'system', content: 'fixed base' }, { role: 'user', content: 'hello' }]);
+    const b = await post([{ role: 'system', content: 'fixed base' }, { role: 'user', content: 'hello' },
+      { role: 'system', content: 'dynamic context' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'continue' }]);
+    assert.equal(b.headers['x-session-id'], a.headers['x-session-id'],
+      '动态段被迁出 system 后，回退派生只看到稳定前缀，session 不再逐轮轮换');
+    assert.equal(b.body.threadId, a.body.threadId, 'threadId 与 x-session-id 同步保持稳定');
   } finally { await s.close(); }
 });
 

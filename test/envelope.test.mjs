@@ -10,6 +10,7 @@ import { setup } from './helpers.mjs';
 
 const AUTH = { Authorization: 'Bearer user_test' };
 const UUID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function generate(proxy, mock, path, body, headers = AUTH) {
   const r = await proxy.post(path, body, headers);
@@ -31,12 +32,26 @@ test('信封键序与 CLI 一致：config…permissionMode, threadId, mode, para
   } finally { await s.close(); }
 });
 
-test('session 非 UUID 时 threadId 整键省略，键序仍为 CLI 顺序', async () => {
+test('session 非 UUID 时归一化为稳定 UUID 并下发 threadId（键序仍为 CLI 顺序）', async () => {
   const s = await setup();
   try {
-    const { body } = await generate(s.proxy, s.mock, '/v1/chat/completions',
+    const { body, headers } = await generate(s.proxy, s.mock, '/v1/chat/completions',
       { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] },
       { ...AUTH, 'x-session-id': 'my-cache-key-001' });
+    assert.match(headers['x-session-id'], UUID_RE, '官方 CLI 的 x-session-id 恒为会话 UUID');
+    assert.deepEqual(Object.keys(body),
+      ['config', 'memory', 'taste', 'skills', 'permissionMode', 'threadId', 'mode', 'params']);
+    assert.equal(body.threadId, headers['x-session-id'], 'threadId 必须与 x-session-id 同值');
+  } finally { await s.close(); }
+});
+
+test('session 非 UUID 且 CC_SESSION_UUID_NORMALIZE=false：threadId 整键省略，键序仍为 CLI 顺序', async () => {
+  const s = await setup({ env: { CC_SESSION_UUID_NORMALIZE: 'false' } });
+  try {
+    const { body, headers } = await generate(s.proxy, s.mock, '/v1/chat/completions',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      { ...AUTH, 'x-session-id': 'my-cache-key-001' });
+    assert.equal(headers['x-session-id'], 'my-cache-key-001', '回滚开关下 session 头原样透传');
     assert.ok(!('threadId' in body), '非 UUID 不得下发 threadId');
     assert.deepEqual(Object.keys(body),
       ['config', 'memory', 'taste', 'skills', 'permissionMode', 'mode', 'params']);

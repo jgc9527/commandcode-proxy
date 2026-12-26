@@ -374,7 +374,35 @@ func ForwardToCC(ctx context.Context, body map[string]any, apiKey string, incomi
 	cfg := config.Get()
 	urlStr := cfg.APIBase + "/v1/generate"
 	traceparent := util.GenerateTraceparent()
+
+	// 缓存修复（实测驱动）：
+	// 1) 先解析会话 ID 并归一化为 UUID（官方 CLI 的 x-session-id / threadId 恒为同一个会话 UUID）。
+	//    必须在 system 迁移**之前**解析，否则迁移改变了 system 会让回退派生的 session 中途轮换。
+	// 2) 再把已确认逐轮变化的小体积 system 块迁到消息末尾，并给断点总数封顶。
+	//    三条协议路径与 web_search 多轮重建都经过本函数，放在这里是唯一收敛点。
+	convKey := envelope.ConversationKey(apiKey, wireModel(body),
+		envelope.ExplicitSessionHeaderKey(incomingHeaders), body)
 	sessionID := envelope.GetSessionID(incomingHeaders, apiKey, promptCacheKey, body)
+	if cfg.SessionUUIDNormalize {
+		sessionID = envelope.NormalizeSessionUUID(sessionID)
+	}
+
+	if cfg.DynamicSystemRelocate {
+		// 在副本上做迁移：调用方（chat.go 首字节前重试、web_search 多轮重建）会复用原 ccBody，
+		// 原地改写会导致重试时重复追加已迁移片段。
+		rewritten := envelope.CloneEnvelopeForRewrite(body)
+		envelope.RelocateDynamicSystem(rewritten, convKey)
+		// 迁移完成后再补稳定前缀断点，保证断点只落在保留下来的稳定 system 上
+		envelope.EnsureCacheBreakpoint(rewritten)
+		if cfg.CacheBreakpointCap {
+			envelope.CapBreakpoints(rewritten)
+		}
+		body = rewritten
+	} else if cfg.CacheBreakpointCap {
+		rewritten := envelope.CloneEnvelopeForRewrite(body)
+		envelope.CapBreakpoints(rewritten)
+		body = rewritten
+	}
 
 	// CLI 的 toWireThreadId：只有合法 UUID 才放进信封；信封始终按 CLI 键序输出。
 	var payload []byte
@@ -385,21 +413,31 @@ func ForwardToCC(ctx context.Context, body map[string]any, apiKey string, incomi
 	}
 
 	headers := map[string]string{
-		"Content-Type":             "application/json",
-		"User-Agent":               "cli",
-		"x-command-code-version":   GetCCVersion(),
-		"x-cli-environment":        "production",
-		"x-cli-surface":            "cli",
-		"x-project-slug":           util.SlugifyProjectPath(cfg.DeviceProfile.ProjectDir),
-		"x-taste-learning":         "false",
-		"x-session-id":             sessionID,
-		"Authorization":            "Bearer " + apiKey,
-		"traceparent":              traceparent,
+		"Content-Type":           "application/json",
+		"User-Agent":             "cli",
+		"x-command-code-version": GetCCVersion(),
+		"x-cli-environment":      "production",
+		"x-cli-surface":          "cli",
+		"x-project-slug":         util.SlugifyProjectPath(cfg.DeviceProfile.ProjectDir),
+		"x-taste-learning":       "false",
+		"x-session-id":           sessionID,
+		"Authorization":          "Bearer " + apiKey,
+		"traceparent":            traceparent,
 	}
 	if cfg.ZDR || incomingHeaders["x-cmd-zdr"] == "1" {
 		headers["x-cmd-zdr"] = "1"
 	}
 	return UpstreamFetch(ctx, "POST", urlStr, headers, payload)
+}
+
+// wireModel 取信封里的模型名（会话状态键的一部分）。
+func wireModel(body map[string]any) string {
+	params, _ := body["params"].(map[string]any)
+	if params == nil {
+		return ""
+	}
+	m, _ := params["model"].(string)
+	return m
 }
 
 // orderedEnvelope 按 CLI 键序重建信封（Go map 无序，用自定义 MarshalJSON 保序）。

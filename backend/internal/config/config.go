@@ -23,7 +23,7 @@ import (
 	"ccp-console/internal/plan"
 )
 
-const AppVersion = "2.6.5"
+const AppVersion = "2.6.6"
 
 // DeviceProfile 是指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用的一份档案。
 type DeviceProfile struct {
@@ -36,21 +36,27 @@ type DeviceProfile struct {
 
 // Config 是生效配置 + 派生值。JSON tag 与 config.json 键一致。
 type Config struct {
-	Port                     int               `json:"port"`
-	Host                     string            `json:"host"`
-	APIBase                  string            `json:"apiBase"`
-	ProjectSlug              string            `json:"projectSlug"`
-	APIKey                   string            `json:"apiKey"`
-	LogFile                  string            `json:"logFile"`
-	LogLevel                 string            `json:"logLevel"`
-	ZDR                      bool              `json:"zdr"`
-	UpstreamProxy            string            `json:"upstreamProxy"`
-	FingerprintSalt          string            `json:"fingerprintSalt"`
-	DeviceProjectDir         string            `json:"deviceProjectDir"`
-	CliMode                  string            `json:"cliMode"`
-	CliSessionMode           string            `json:"cliSessionMode"`
-	EmptySystemPlaceholder   bool              `json:"emptySystemPlaceholder"`
-	ChatSessionFallback      bool              `json:"chatSessionFallback"`
+	Port                   int    `json:"port"`
+	Host                   string `json:"host"`
+	APIBase                string `json:"apiBase"`
+	ProjectSlug            string `json:"projectSlug"`
+	APIKey                 string `json:"apiKey"`
+	LogFile                string `json:"logFile"`
+	LogLevel               string `json:"logLevel"`
+	ZDR                    bool   `json:"zdr"`
+	UpstreamProxy          string `json:"upstreamProxy"`
+	FingerprintSalt        string `json:"fingerprintSalt"`
+	DeviceProjectDir       string `json:"deviceProjectDir"`
+	CliMode                string `json:"cliMode"`
+	CliSessionMode         string `json:"cliSessionMode"`
+	EmptySystemPlaceholder bool   `json:"emptySystemPlaceholder"`
+	ChatSessionFallback    bool   `json:"chatSessionFallback"`
+	// DynamicSystemRelocate：把 params.system 里逐轮变化的尾段剥离并按原位置持久重放（保证上一轮请求是本轮严格前缀）。
+	DynamicSystemRelocate bool `json:"dynamicSystemRelocate"`
+	// CacheBreakpointCap：wire 请求的缓存断点总数封顶 4（超限时从最旧的消息断点开始移除）。
+	CacheBreakpointCap bool `json:"cacheBreakpointCap"`
+	// SessionUUIDNormalize：会话键归一化为合法 UUID（官方 CLI 的 x-session-id / threadId 恒为会话 UUID）。
+	SessionUUIDNormalize     bool              `json:"sessionUUIDNormalize"`
 	WebSearch                bool              `json:"webSearch"`
 	UseProviderModels        bool              `json:"useProviderModels"`
 	ModelRefreshIntervalMs   int               `json:"modelRefreshIntervalMs"`
@@ -103,7 +109,8 @@ type Config struct {
 var defaultKeys = []string{
 	"port", "host", "apiBase", "projectSlug", "apiKey", "logFile", "logLevel", "zdr",
 	"upstreamProxy", "fingerprintSalt", "deviceProjectDir", "cliMode", "cliSessionMode",
-	"emptySystemPlaceholder", "chatSessionFallback", "webSearch", "useProviderModels", "modelRefreshIntervalMs",
+	"emptySystemPlaceholder", "chatSessionFallback", "dynamicSystemRelocate", "cacheBreakpointCap", "sessionUUIDNormalize",
+	"webSearch", "useProviderModels", "modelRefreshIntervalMs",
 	"modelPlanFilter", "modelPlanOverride", "modelPlanOverrides", "requireAccessKey",
 	"webSearchTimeoutMs", "streamIdleMs", "nonstreamIdleMs", "firstTokenTimeoutMs", "upstreamRetryMax",
 	"upstreamRetryBaseMs", "maxInflight", "clientDrainTimeoutMs", "maxBodyMb",
@@ -150,6 +157,9 @@ var envMap = map[string]envSpec{
 	"cliSessionMode":           {"CC_CLI_SESSION_MODE", func(v string) (any, bool) { return v, true }},
 	"emptySystemPlaceholder":   {"CC_EMPTY_SYSTEM_PLACEHOLDER", func(v string) (any, bool) { return v != "false", true }},
 	"chatSessionFallback":      {"CC_CHAT_STABLE_SESSION_FALLBACK", func(v string) (any, bool) { return v != "false", true }},
+	"dynamicSystemRelocate":    {"CC_DYNAMIC_SYSTEM_RELOCATE", func(v string) (any, bool) { return v != "false", true }},
+	"cacheBreakpointCap":       {"CC_CACHE_BREAKPOINT_CAP", func(v string) (any, bool) { return v != "false", true }},
+	"sessionUUIDNormalize":     {"CC_SESSION_UUID_NORMALIZE", func(v string) (any, bool) { return v != "false", true }},
 	"upstreamProxy":            {"CC_UPSTREAM_PROXY", func(v string) (any, bool) { return v, true }},
 	"webSearch":                {"CC_WEB_SEARCH", func(v string) (any, bool) { return v == "1", true }},
 	"webSearchTimeoutMs":       {"CC_WEB_SEARCH_TIMEOUT_MS", parseEnvInt},
@@ -225,6 +235,9 @@ func defaultConfig() *Config {
 		CliSessionMode:           "interactive",
 		EmptySystemPlaceholder:   true,
 		ChatSessionFallback:      true,
+		DynamicSystemRelocate:    true,
+		CacheBreakpointCap:       true,
+		SessionUUIDNormalize:     true,
 		UseProviderModels:        true,
 		ModelRefreshIntervalMs:   5 * 60 * 1000,
 		ModelPlanFilter:          false,
@@ -386,6 +399,21 @@ func setField(cfg *Config, key string, v any) bool {
 	case "chatSessionFallback":
 		if b, ok := toBool(v); ok {
 			cfg.ChatSessionFallback = b
+			return true
+		}
+	case "dynamicSystemRelocate":
+		if b, ok := toBool(v); ok {
+			cfg.DynamicSystemRelocate = b
+			return true
+		}
+	case "cacheBreakpointCap":
+		if b, ok := toBool(v); ok {
+			cfg.CacheBreakpointCap = b
+			return true
+		}
+	case "sessionUUIDNormalize":
+		if b, ok := toBool(v); ok {
+			cfg.SessionUUIDNormalize = b
 			return true
 		}
 	case "webSearch":
@@ -565,6 +593,12 @@ func fieldValue(cfg *Config, key string) any {
 		return cfg.EmptySystemPlaceholder
 	case "chatSessionFallback":
 		return cfg.ChatSessionFallback
+	case "dynamicSystemRelocate":
+		return cfg.DynamicSystemRelocate
+	case "cacheBreakpointCap":
+		return cfg.CacheBreakpointCap
+	case "sessionUUIDNormalize":
+		return cfg.SessionUUIDNormalize
 	case "webSearch":
 		return cfg.WebSearch
 	case "useProviderModels":
@@ -851,6 +885,9 @@ var fieldRules = map[string]fieldRule{
 	"cliSessionMode":           {kind: "enum", values: []string{"interactive", "non-interactive"}},
 	"emptySystemPlaceholder":   {kind: "bool"},
 	"chatSessionFallback":      {kind: "bool"},
+	"dynamicSystemRelocate":    {kind: "bool"},
+	"cacheBreakpointCap":       {kind: "bool"},
+	"sessionUUIDNormalize":     {kind: "bool"},
 	"webSearch":                {kind: "bool"},
 	"useProviderModels":        {kind: "bool"},
 	"modelRefreshIntervalMs":   {kind: "int", min: 0, hasMin: true},

@@ -2,6 +2,7 @@
 // 这类断言是挡住「静默丢消息 / 静默改语义」回归的关键 —— 只看 HTTP 状态码看不出来。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import { setup } from './helpers.mjs';
 
 const AUTH = { Authorization: 'Bearer user_test' };
@@ -299,29 +300,48 @@ test('messages：Anthropic tool_result 上的 cache_control 下发到 wire tool-
 test('messages：metadata.user_id 作为 session 候选（无显式 session header 时）', async () => {
   const s = await setup();
   try {
-    const r = await s.proxy.post('/v1/messages', {
-      model: 'm', max_tokens: 100, stream: true,
-      metadata: { user_id: 'user_abc12345_session_xyz' },
-      messages: [{ role: 'user', content: 'hi' }],
-    }, { 'x-api-key': 'user_test' });
-    await r.text();
-    const g = s.mock.lastGenerate();
-    assert.equal(g.headers['x-session-id'], 'user_abc12345_session_xyz',
-      'metadata.user_id 应作为 session 候选，保证同一会话的缓存亲和');
+    const post = async (userId, messages) => {
+      const r = await s.proxy.post('/v1/messages', {
+        model: 'm', max_tokens: 100, stream: true,
+        metadata: { user_id: userId }, messages,
+      }, { 'x-api-key': 'user_test' });
+      await r.text();
+      const g = s.mock.lastGenerate();
+      assert.equal(g.body.threadId, g.headers['x-session-id'], 'threadId 与 x-session-id 同值');
+      return g.headers['x-session-id'];
+    };
+    const sid = await post('user_abc12345_session_xyz', [{ role: 'user', content: 'hi' }]);
+    assert.match(sid, UUID_RE,
+      'metadata.user_id 归一化为会话 UUID（官方 CLI 只发 UUID；整段字符串塞进 header 会被上游当作非 UUID）');
+    const sid2 = await post('user_abc12345_session_xyz', [
+      { role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'again' },
+    ]);
+    assert.equal(sid2, sid, '同一 metadata.user_id 跨轮必须稳定');
+    const sid3 = await post('user_abc12345_session_other', [{ role: 'user', content: 'hi' }]);
+    assert.notEqual(sid3, sid, '不同 metadata.user_id 必须是不同会话');
   } finally { await s.close(); }
 });
 
 test('messages：显式 x-session-id 优先于 metadata.user_id', async () => {
   const s = await setup();
   try {
-    const r = await s.proxy.post('/v1/messages', {
-      model: 'm', max_tokens: 100, stream: true,
-      metadata: { user_id: 'user_abc12345_session_xyz' },
-      messages: [{ role: 'user', content: 'hi' }],
-    }, { 'x-api-key': 'user_test', 'x-session-id': 'explicit-session-1234' });
-    await r.text();
-    assert.equal(s.mock.lastGenerate().headers['x-session-id'], 'explicit-session-1234',
-      '显式 session header 优先级高于 metadata.user_id');
+    const post = async (headers) => {
+      const r = await s.proxy.post('/v1/messages', {
+        model: 'm', max_tokens: 100, stream: true,
+        metadata: { user_id: 'user_abc12345_session_xyz' },
+        messages: [{ role: 'user', content: 'hi' }],
+      }, { 'x-api-key': 'user_test', ...headers });
+      await r.text();
+      const g = s.mock.lastGenerate();
+      assert.equal(g.body.threadId, g.headers['x-session-id'], 'threadId 与 x-session-id 同值');
+      return g.headers['x-session-id'];
+    };
+    const explicit = await post({ 'x-session-id': 'explicit-session-1234' });
+    const fromMetadata = await post({});
+    const explicit2 = await post({ 'x-session-id': 'explicit-session-1234' });
+    assert.match(explicit, UUID_RE);
+    assert.equal(explicit2, explicit, '显式 session header 必须稳定映射到同一 UUID');
+    assert.notEqual(fromMetadata, explicit, '显式 session header 优先级高于 metadata.user_id');
   } finally { await s.close(); }
 });
 
@@ -332,10 +352,15 @@ test('responses：prompt_cache_key 透传为 session 候选并补 system 末块�
       model: 'm', stream: true, prompt_cache_key: 'cache-key-12345',
       instructions: 'sys prompt', input: 'hi',
     });
-    assert.equal(headers['x-session-id'], 'cache-key-12345',
-      'responses 的 prompt_cache_key 必须参与 session 选择');
+    assert.match(headers['x-session-id'], UUID_RE, 'responses 的 prompt_cache_key 必须参与 session 选择（归一化为 UUID）');
+    assert.equal(s.mock.lastGenerate().body.threadId, headers['x-session-id'], 'threadId 与 x-session-id 同值');
     assert.deepEqual(params.system[0].cache_control, { type: 'ephemeral' },
       '无客户端断点时，prompt_cache_key 应在 system 末块补断点');
+    await wireMessages(s.proxy, s.mock, '/v1/responses', {
+      model: 'm', stream: true, prompt_cache_key: 'cache-key-99999',
+      instructions: 'sys prompt', input: 'hi',
+    });
+    assert.notEqual(s.mock.lastGenerate().headers['x-session-id'], headers['x-session-id'], '不同 prompt_cache_key 必须是不同会话');
   } finally { await s.close(); }
 });
 

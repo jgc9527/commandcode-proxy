@@ -102,7 +102,10 @@ ccp-console/
 | `zdr` | `CMD_ZDR` | `false` | 请求 ZDR-only 路由 |
 | `cliMode` / `cliSessionMode` | `CC_CLI_MODE` / `CC_CLI_SESSION_MODE` | `agent` / `interactive` | 信封 / lifecycle 的 mode |
 | `emptySystemPlaceholder` | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | 无 system 时发空格占位 |
-| `chatSessionFallback` | `CC_CHAT_STABLE_SESSION_FALLBACK` | `true` | `/v1/chat/completions` 无显式会话键时，只用首条稳定 system 与首条 user 派生回退 session；设为 `false` 回滚旧的整段 system 哈希 |
+| `chatSessionFallback` | `CC_CHAT_STABLE_SESSION_FALLBACK` | `true` | 无显式会话键时用稳定锚点（首块 system 前 256 字节 + 首条 user）派生回退 session；设为 `false` 回滚旧的整段 system 哈希 |
+| `dynamicSystemRelocate` | `CC_DYNAMIC_SYSTEM_RELOCATE` | `true` | 把逐轮变化的动态 system 尾段移出 `params.system` 并按原轮次位置持久重放为 user 消息（含首轮冷启动剥离与 New API 合并单块 LCP 尾切），保证上一轮 prompt 是本轮严格前缀（实测否则 GPT 系列命中率为 0 或随对话衰减） |
+| `cacheBreakpointCap` | `CC_CACHE_BREAKPOINT_CAP` | `true` | 缓存断点总数封顶 4，超限时优先裁掉最旧的消息级断点 |
+| `sessionUUIDNormalize` | `CC_SESSION_UUID_NORMALIZE` | `true` | 把非 UUID 的会话标识（含 `metadata.user_id` JSON、自定义 `prompt_cache_key`）归一化为稳定 UUID，同时写入 `x-session-id` 与 `threadId` |
 | `webSearch` | `CC_WEB_SEARCH` | `false` | 代执行 Anthropic `web_search_20250305` |
 | `webSearchTimeoutMs` | `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | |
 | `maxBodyMb` | `CC_MAX_BODY_MB` | `100` | 请求体上限，超限 413 |
@@ -190,9 +193,10 @@ ccp-console/
 
 ### 缓存命中与信息传递
 
-- **Session**：优先级 `x-session-id` → `x-claude-code-session-id` → `session_id` → `prompt_cache_key`（`/v1/messages` 的 `metadata.user_id` 也作为候选）→ 回退派生 UUID。`/v1/messages` 与 `/v1/responses` 仍用 `DeriveSessionID`（`apiKey + model + 完整 system + 首条 user`）；`/v1/chat/completions` 默认改用 `DeriveChatSessionID`：只哈希 `apiKey + model + 首条非空 system（归一化 CLI 末尾换行）+ 首条 user`，后续追加轮次或动态 system 变化不会改 session（`chatSessionFallback:false` 或 `CC_CHAT_STABLE_SESSION_FALLBACK=false` 可回滚）。同一模板+同一开场白的独立 Chat 对话会共享回退 session；要精确区分请传稳定 `prompt_cache_key` / `x-session-id`。合法 UUID 同时写入信封 `threadId`，非 UUID 省略该键，信封键序固定为 CLI 顺序（原始字节跨请求稳定）。
-- **缓存断点**：客户端在 system / 消息 / tool_result 块上的 `cache_control` 原样下发（Anthropic `tool_result.cache_control` 落到 wire `tool-result`）；只要已有任意客户端断点就不再补。无客户端断点时对齐官方 CLI `toWireSystem`：给 `params.system` 最前面的至多两个非空文本块各补一个 `cache_control:{type:"ephemeral"}`（含无 system 时的空格占位块；不再打最后一个动态 system 块）；没有可用 system 块时落到首条 user 文本块。`/v1/chat/completions` 无条件执行兜底，普通 OpenAI 客户端不传 `prompt_cache_key` 也会获得断点；`/v1/messages` 以最终 session 触发，`/v1/responses` 带 `prompt_cache_key` 时由 `BuildCcRequest` 触发。
-- **用量解析**：`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens` / `noCacheTokens` 与顶层 `cachedInputTokens` 兼容；`/v1/chat/completions` 流式与非流式在 `finish-step` 只有 `usage` 时也会计入。Chat 路径通过 `MergeUsage` 合并 `finish-step.usage` 与后续 `finish.totalUsage` / `finish.usage`：input/output 以最终汇总为准，但汇总未携带的缓存字段保留先前值；只有后续事件明确给出缓存字段（包括显式的 `0`）才覆盖，避免把已报告的命中误清零。`/v1/responses` 流式在 `finish-step` 只有 `usage` 时也会计入。
+- **Session / threadId**：优先级 `x-session-id` → `x-claude-code-session-id` → `session_id` → `prompt_cache_key`（`/v1/messages` 的 `metadata.user_id` 也作为候选）→ 稳定锚点派生 UUID（哈希 `apiKey + model + 首块非空 system 前 256 字节（去尾换行）+ 首条 user 文本`，动态尾部变化不会改 session；New API 单块拼接场景同样稳定）。默认开启 `sessionUUIDNormalize`：非 UUID 的会话键确定性归一化为 UUID（`metadata.user_id` JSON 提取其中的 `session_id`），**同一个 UUID 同时写入 HTTP `x-session-id` 与信封 `threadId`**（对齐官方 CLI 的 wire 格式）。设为 `sessionUUIDNormalize:false` 可回滚「非 UUID 原样透传、省略 threadId」的旧行为。信封键序固定为 CLI 顺序。
+- **动态 system 迁移与持久位置重放（`dynamicSystemRelocate`，默认开启）**：实测上游规则：① `params.system` 中只要保留逐轮变化的尾块，GPT 系列缓存命中率恒为 0%（断点也救不了）；② 若只把动态块临时挂在当轮消息末尾、下一轮不重放，上一轮完整 prompt 就不再是本轮前缀，命中只能停在 system 断点处并随对话变长持续衰减。代理按会话记录已迁出的片段与「客户端消息边界位置」（`After=k`），每轮按原位置重放为独立 `user` 消息，并把新迁出的片段追加在当前客户端末尾——从而保证**上一轮实际发往上游的完整请求是本轮的严格前缀**（实测 GPT t2 起稳定 97.8~98.2% 不衰减，接近纯静态 98.9% 上限）。识别规则：首轮冷启动只从尾部往前剥离「不带 `cache_control`、长度 < 2000 字符且前面存在断点锚点或 ≥1200 字符稳定块」的连续小尾块（从不搬首块 `sys[0]`）；第 2 轮起与上一轮实际发出的稳定块序列做 LCS 比对，搬出发生变化的 < 2000 字符小块；对 ≥ 2000 字符的大块（如 New API 将多个 system 块无分隔拼成的单块）尝试 LCP 换行符对齐切尾（保留前缀 ≥1000 字节且过半、尾段 ≤2000 字节），保留块字节（含末尾换行）一字不改。**安全守卫**：绝不把 `params.system` 迁空（防止上游注入默认提示词 issue #17）；同一份客户端 body 重试幂等（在 `CloneEnvelopeForRewrite` 副本上处理，不污染 `chat.go` 重试或 `web_search` 复用的原 body）；不同会话按显式会话头隔离基线。Anthropic 模型（`claude`/`anthropic`）按 token 前缀匹配，仅迁移 system 断点之前的动态小块。兜底断点在迁移之后补给稳定 `kept` 前缀。设为 `dynamicSystemRelocate:false` 完全关闭并恢复旧的断点兜底时机。
+- **缓存断点**：客户端在 system / 消息 / tool_result 块上的 `cache_control` 原样下发（Anthropic `tool_result.cache_control` 落到 wire `tool-result`）；没有客户端断点时给最前面的至多两个非空 system 块（含空格占位块）补 `cache_control:{type:"ephemeral"}`。断点总数超过 4 时（`cacheBreakpointCap` 默认开启），从最旧的消息级断点开始移除，优先保住稳定 system 断点，避免超过上游 4 个断点的上限。信封顶层**不下发 `promptCache`**（实测上游 schema 只接受字面量 `"off"`，其语义是**关闭**缓存）。
+- **用量解析**：`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens` / `noCacheTokens` 与顶层 `cachedInputTokens` 兼容；Chat、Anthropic Messages、Responses 的流式与非流式均通过 `MergeUsage` 合并 `finish-step.usage` 与后续 `finish.totalUsage` / `finish.usage`（汇总未带缓存字段时保留先前值，只有显式给出字段才覆盖）。上游 `finish` 之后发来的独立 `cache-write-tokens` 事件不计入 Anthropic `cache_creation_input_tokens`（实测该值已包含在 `inputTokens` 内，若叠加会使总输入重复计数）。遥测 `InputTokens` 记录总输入（含缓存读取），Anthropic 响应体 `input_tokens` 只含非缓存部分。
 
 ## 请求记录 · SQLite 持久化、大小限制与按时间筛选
 

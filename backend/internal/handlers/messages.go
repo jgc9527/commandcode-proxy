@@ -84,9 +84,22 @@ func handleMessages(c *Ctx) {
 	// 同时写回 openaiReq，web_search 多轮重建信封时也会继续带上断点兜底。
 	headers := httpx.HeaderMap(c.R.Header)
 	ccBody := envelope.BuildCcRequest(openaiReq)
+	// 显式会话头 / metadata.user_id 优先；都没有时按「稳定锚点」派生
+	// （首条非空 system + 首条非 reminder 的 user 文本），避免尾部动态 system 逐轮改变 session ID。
 	sessionID := envelope.GetSessionID(headers, apiKey, promptCacheKey, ccBody)
+	if envelope.ExplicitSessionKey(headers, promptCacheKey) == "" {
+		sessionID = envelope.DeriveChatSessionID(apiKey, ccBody)
+	}
+	if config.Get().SessionUUIDNormalize {
+		sessionID = envelope.NormalizeSessionUUID(sessionID)
+	}
+	// 把最终 session 同时作为 promptCacheKey 传下去：openaiReq 供断点兜底与 web_search 多轮重建使用，
+	// 传给 ForwardToCC 的 session 也是同一个值，避免 ForwardToCC 在迁移后的 system 上二次派生出不同 session。
 	openaiReq["prompt_cache_key"] = sessionID
-	envelope.EnsureCacheBreakpoint(ccBody)
+	promptCacheKey = sessionID
+	if !config.Get().DynamicSystemRelocate {
+		envelope.EnsureCacheBreakpoint(ccBody)
+	}
 
 	startTime := NowMs()
 	reqCtx := c.R.Context()
@@ -557,9 +570,9 @@ func messagesNonStream(c *Ctx, clientCtx context.Context, attemptCancel *context
 				}
 				fr = translate.MapFinishReason(f)
 				if tu, ok := event["totalUsage"].(map[string]any); ok {
-					usage = translate.ParseUsage(tu)
+					usage = translate.MergeUsage(usage, translate.ParseUsage(tu))
 				} else if u, ok := event["usage"].(map[string]any); ok {
-					usage = translate.ParseUsage(u)
+					usage = translate.MergeUsage(usage, translate.ParseUsage(u))
 				}
 			case "error":
 				mapped := apierr.MapCcEventError(event)

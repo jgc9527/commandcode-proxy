@@ -2,8 +2,8 @@
 package translate
 
 import (
-	"crypto/sha256"
 	"ccp-console/internal/apierr"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -34,8 +34,8 @@ var serverToolTypes = map[string]string{
 const defaultWebSearchMaxUses = 5
 
 var (
-	strippedMu       sync.Mutex
-	strippedWarned   = map[string]bool{}
+	strippedMu     sync.Mutex
+	strippedWarned = map[string]bool{}
 )
 
 func warnServerToolStripped(typ string) {
@@ -286,9 +286,36 @@ func ConvertAnthropicToOpenAI(anthropicReq map[string]any) AnthropicToOpenAI {
 				}
 				openaiMessages = append(openaiMessages, map[string]any{"role": "user", "content": content})
 			}
+		} else if role == "system" || role == "developer" {
+			// 客户端 messages 里的 role:"system"（如 Claude Code 桌面端下发的 # Environment 上下文）：
+			// 此前循环只处理 user/assistant 会把它整段静默丢弃。上游 /v1/generate 的 params.messages
+			// 不接受 system 角色（400），也不能塞回 params.system（会破坏稳定 system 前缀缓存），
+			// 因此原位置转成 user 文本块保留上下文与断点。
+			parts := []any{}
+			if s, ok := msg["content"].(string); ok {
+				if s != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": s})
+				}
+			} else if arr, ok := msg["content"].([]any); ok {
+				for _, b := range arr {
+					bm, _ := b.(map[string]any)
+					if bm == nil {
+						continue
+					}
+					if bm["type"] == "text" || bm["type"] == "" {
+						p := map[string]any{"type": "text", "text": strOf(bm["text"])}
+						if cc, ok := bm["cache_control"]; ok && cc != nil {
+							p["cache_control"] = cc
+						}
+						parts = append(parts, p)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				openaiMessages = append(openaiMessages, map[string]any{"role": "user", "content": parts})
+			}
 		}
 	}
-
 	model := strOf(anthropicReq["model"])
 	if model == "" {
 		model = "deepseek/deepseek-v4-flash"
@@ -343,7 +370,7 @@ func ConvertAnthropicToOpenAI(anthropicReq map[string]any) AnthropicToOpenAI {
 						"name":        name,
 						"description": "Search the web for current information. Returns a numbered list of results with title, URL and snippet. Use it when the answer depends on recent events or facts you are not certain about.",
 						"parameters": map[string]any{
-							"type": "object",
+							"type":       "object",
 							"properties": map[string]any{"query": map[string]any{"type": "string", "description": "The search query"}},
 							"required":   []any{"query"},
 						},
@@ -440,23 +467,22 @@ type UsageCarry struct {
 
 // AnthropicCtx 是翻译器的共享上下文（搜索循环多轮复用）。
 type AnthropicCtx struct {
-	BytesReceived      int
-	LastCcEvent        string
-	InputTokens        int
-	OutputTokens       int
-	CachedInputTokens  int
-	CacheWriteTokens   int
-	UpstreamError      *apierr.Mapped
-	ServerTools        map[string]*ServerTool
-	PendingSearches    []PendingSearch
-	UsageCarry         *UsageCarry
-	SearchCount        int
-	NextBlockIndex     int
+	BytesReceived        int
+	LastCcEvent          string
+	InputTokens          int
+	OutputTokens         int
+	CachedInputTokens    int
+	CacheWriteTokens     int
+	UpstreamError        *apierr.Mapped
+	ServerTools          map[string]*ServerTool
+	PendingSearches      []PendingSearch
+	UsageCarry           *UsageCarry
+	SearchCount          int
+	NextBlockIndex       int
 	SuppressMessageStart bool
-	ThinkingAll        string
-	RoundText          string
+	ThinkingAll          string
+	RoundText            string
 }
-
 
 // AnthropicSseTranslator 逐行产生 Anthropic SSE 事件。
 type AnthropicSseTranslator struct {
@@ -464,22 +490,25 @@ type AnthropicSseTranslator struct {
 	messageID string
 	ctx       *AnthropicCtx
 
-	nextBlockIndex     int
-	currentBlockIndex  int
-	currentBlockType   string
-	blockStarted       bool
-	inputTokens        int
-	outputTokens       int
-	cachedInputTokens  int
-	cacheWriteTokens   int
-	noCacheTokens      int
-	hasNoCache         bool
-	stopReason         string
-	finishNorm         string
-	sawFinish          bool
-	hasError           bool
+	nextBlockIndex    int
+	currentBlockIndex int
+	currentBlockType  string
+	blockStarted      bool
+	inputTokens       int
+	outputTokens      int
+	cachedInputTokens int
+	cacheWriteTokens  int
+	noCacheTokens     int
+	hasNoCache        bool
+	// lastUsage 保留上一个 usage 事件（finish-step）的解析结果，供 MergeUsage 合并：
+	// finish 的汇总可能省略缓存字段，不能把 finish-step 已上报的命中清零。
+	lastUsage           *Usage
+	stopReason          string
+	finishNorm          string
+	sawFinish           bool
+	hasError            bool
 	currentThinkingText string
-	started            bool
+	started             bool
 }
 
 // NewAnthropicSseTranslator 创建翻译器；返回首批事件（message_start）。
@@ -654,7 +683,9 @@ func (t *AnthropicSseTranslator) ParseLine(line string) []string {
 			um = u
 		}
 		if um != nil {
-			u := ParseUsage(um)
+			// 与 Chat 路径一致：finish 的汇总可能省略缓存字段，合并而不是覆盖。
+			u := MergeUsage(t.lastUsage, ParseUsage(um))
+			t.lastUsage = u
 			NormalizeUsage(u)
 			t.inputTokens = u.InputTokens
 			t.outputTokens = u.OutputTokens
@@ -741,10 +772,10 @@ func (t *AnthropicSseTranslator) Finalize() ([]string, bool) {
 		}
 	}
 	finalUsage := map[string]any{
-		"output_tokens":                t.outputTokens + carry.Output,
-		"cache_read_input_tokens":      t.cachedInputTokens + carry.Cached,
-		"cache_creation_input_tokens":  t.cacheWriteTokens + carry.CacheWrite,
-		"input_tokens":                 inTok + carry.Input,
+		"output_tokens":               t.outputTokens + carry.Output,
+		"cache_read_input_tokens":     t.cachedInputTokens + carry.Cached,
+		"cache_creation_input_tokens": t.cacheWriteTokens + carry.CacheWrite,
+		"input_tokens":                inTok + carry.Input,
 	}
 	// 遥测口径：ctx.InputTokens 记录总输入（含缓存读取与缓存写入），OutputTokens / CachedInputTokens 为跨轮汇总；
 	// 响应体里的 input_tokens 仍按 Anthropic 契约只含非缓存部分。

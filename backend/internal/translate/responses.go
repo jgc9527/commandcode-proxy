@@ -2,8 +2,8 @@
 package translate
 
 import (
-	"crypto/rand"
 	"ccp-console/internal/apierr"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -196,7 +196,12 @@ func TrimToolImages(messages []map[string]any) {
 		if len(keep) == 0 || used+len(url) <= budget {
 			keep[i] = true
 			used += len(url)
+			continue
 		}
+		// 装不下就停：保留集必须是「从最新开始的连续后缀」。
+		// 继续往更老的找会让被裁掉的旧图在后续轮次「复活」，改写历史中段，
+		// 上游按位置匹配的前缀缓存从该点起整段失效（上游 PR #74 的实测事故）。
+		break
 	}
 	if len(keep) == len(refs) {
 		return
@@ -482,17 +487,17 @@ func BuildResponsesUsage(u *Usage, fallbackOutputTokens int) map[string]any {
 			"cached_tokens":      u.CachedInputTokens,
 			"cache_write_tokens": u.CacheWriteTokens,
 		},
-		"output_tokens":          outTok,
-		"output_tokens_details":  map[string]any{"reasoning_tokens": 0},
-		"total_tokens":           inTok + outTok,
+		"output_tokens":         outTok,
+		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+		"total_tokens":          inTok + outTok,
 	}
 }
 
 // ToolCall 是 tool_calls 的通用形态。
 type ToolCall struct {
-	ID       string
-	Name     string
-	Args     string
+	ID   string
+	Name string
+	Args string
 }
 
 // BuildResponsesOutput 构造 output 数组。
@@ -577,7 +582,7 @@ func BuildResponsesObject(responseID, model string, created int64, fullText, thi
 		"model": model, "output": BuildResponsesOutput(fullText, thinkingText, toolCalls),
 		"output_text": fullText, "parallel_tool_calls": true, "previous_response_id": nil,
 		"reasoning": reasoning, "store": false, "temperature": temperature,
-		"text": map[string]any{"format": map[string]any{"type": "text"}},
+		"text":        map[string]any{"format": map[string]any{"type": "text"}},
 		"tool_choice": toolChoice, "tools": tools, "top_p": topP, "truncation": "disabled",
 		"usage": BuildResponsesUsage(usage, 0), "user": nil, "metadata": map[string]any{},
 	}
@@ -598,15 +603,15 @@ type ResponsesSseTranslator struct {
 	responseID string
 	created    int64
 
-	seq        int
-	createdSent bool
-	current    *respItem
-	outputIndex int
-	doneItems  []map[string]any
-	usage      *Usage
-	textAcc    string
+	seq          int
+	createdSent  bool
+	current      *respItem
+	outputIndex  int
+	doneItems    []map[string]any
+	usage        *Usage
+	textAcc      string
 	finishReason string
-	sawFinish  bool
+	sawFinish    bool
 
 	LastCcEvent       string
 	UpstreamError     *apierr.Mapped
@@ -815,7 +820,8 @@ func (t *ResponsesSseTranslator) ParseLine(line string) []string {
 			um = u
 		}
 		if um != nil {
-			u := ParseUsage(um)
+			// finish 的汇总可能省略缓存字段：合并 finish-step 已上报的值，不要清零。
+			u := MergeUsage(t.usage, ParseUsage(um))
 			NormalizeUsage(u)
 			t.usage = u
 			t.InputTokens = u.InputTokens

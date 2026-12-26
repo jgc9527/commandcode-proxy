@@ -108,10 +108,17 @@ func handleResponses(c *Ctx) {
 	}
 	ccBody := envelope.BuildCcRequest(chatReq)
 	promptCacheKey, _ := chatReq["prompt_cache_key"].(string)
+	// 在 system 迁移**之前**解析会话 ID，并把它作为最终会话键传进 ForwardToCC，
+	// 避免 ForwardToCC 在迁移后的 system 上重新派生出与首轮不同的 session。
+	headers := httpx.HeaderMap(c.R.Header)
+	if headers["x-session-id"] != "" || headers["x-claude-code-session-id"] != "" || headers["session_id"] != "" || promptCacheKey != "" {
+		promptCacheKey = envelope.GetSessionID(headers, apiKey, promptCacheKey, ccBody)
+	} else {
+		promptCacheKey = envelope.DeriveChatSessionID(apiKey, ccBody)
+	}
 	chatReq = nil
 	respReq = nil
 
-	headers := httpx.HeaderMap(c.R.Header)
 	startTime := NowMs()
 	reqCtx := c.R.Context()
 	clientCtx, cancelClient := context.WithCancel(reqCtx)
@@ -325,9 +332,9 @@ func responsesNonStream(c *Ctx, actx context.Context, acancel context.CancelFunc
 			}
 			finishReason = translate.MapFinishReason(f)
 			if tu, ok := event["totalUsage"].(map[string]any); ok {
-				usage = translate.ParseUsage(tu)
+				usage = translate.MergeUsage(usage, translate.ParseUsage(tu))
 			} else if u, ok := event["usage"].(map[string]any); ok {
-				usage = translate.ParseUsage(u)
+				usage = translate.MergeUsage(usage, translate.ParseUsage(u))
 			}
 		case "error":
 			mapped := apierr.MapCcEventError(event)

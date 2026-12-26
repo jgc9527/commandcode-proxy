@@ -86,10 +86,9 @@ func formatSessionUUID(sum []byte) string {
 }
 
 // DeriveChatSessionID 为没有显式会话键的 OpenAI Chat 客户端派生稳定的回退会话。
-// 与 DeriveSessionID 不同，它只取第一条非空 system 文本和第一条 user 文本：
-// Chat 客户端常把会随每轮变化的上下文作为后续 system 消息下发，整段哈希会让每轮
-// 都变成新 threadId，破坏上游缓存亲和。这里不替代客户端显式 prompt_cache_key/
-// x-session-id；只是无显式键时的稳定锚点（由 chatSessionFallback 控制启用）。
+// 只取首条非空 system 的前 256 字节锚点（不含逐轮变化的尾部动态上下文）和首条 user 文本：
+// New API 会把多个 system 块无分隔拼成一个大字符串且尾部带环境信息，哈希整段会让 session 每轮换一个。
+// 这里不替代客户端显式 prompt_cache_key/x-session-id（由 chatSessionFallback 控制启用）。
 func DeriveChatSessionID(apiKey string, ccBody map[string]any) string {
 	h := sha1.New()
 	h.Write([]byte(apiKey))
@@ -101,24 +100,30 @@ func DeriveChatSessionID(apiKey string, ccBody map[string]any) string {
 	model, _ := params["model"].(string)
 	h.Write([]byte(model))
 	h.Write([]byte{0})
+	writeAnchor := func(t string) bool {
+		t = strings.TrimRight(t, "\n")
+		if t == "" {
+			return false
+		}
+		if len(t) > 256 {
+			t = t[:256]
+		}
+		h.Write([]byte(t))
+		h.Write([]byte{0})
+		return true
+	}
 	switch system := params["system"].(type) {
 	case []any:
 		for _, b := range system {
-			bm, ok := b.(map[string]any)
-			if !ok {
-				continue
-			}
-			if t, ok := bm["text"].(string); ok && t != "" {
-				h.Write([]byte(strings.TrimRight(t, "\n")))
-				h.Write([]byte{0})
-				break
+			if bm, ok := b.(map[string]any); ok {
+				if writeAnchor(strOf(bm["text"])) {
+					break
+				}
 			}
 		}
 	case []map[string]any:
 		for _, bm := range system {
-			if t, ok := bm["text"].(string); ok && t != "" {
-				h.Write([]byte(strings.TrimRight(t, "\n")))
-				h.Write([]byte{0})
+			if writeAnchor(strOf(bm["text"])) {
 				break
 			}
 		}
@@ -417,7 +422,9 @@ func BuildCcRequest(openaiReq map[string]any) map[string]any {
 	// 给稳定前缀补断点。OpenAI Chat 由 handler 无条件调用 EnsureCacheBreakpoint，
 	// 因此普通 Chat 客户端即使不传 prompt_cache_key 也会获得同样的兜底。
 	if promptCacheKey, ok := openaiReq["prompt_cache_key"].(string); ok && promptCacheKey != "" {
-		EnsureCacheBreakpoint(body)
+		if !cfg.DynamicSystemRelocate {
+			EnsureCacheBreakpoint(body)
+		}
 	}
 	if v, ok := openaiReq["temperature"]; ok && v != nil {
 		params["temperature"] = v

@@ -152,7 +152,11 @@ func HandleChat(c *Ctx) {
 	}
 	// 不再以客户端是否传 prompt_cache_key 为前提：无论是否带 key，没有客户端
 	// 断点时都给稳定前缀补 cache_control（已有客户端标记则保持原样）。
-	envelope.EnsureCacheBreakpoint(ccBody)
+	// 开启动态 system 迁移时，断点兜底放到 ForwardToCC 迁移出稳定前缀之后再打，
+	// 避免兜底断点提前打在动态尾块上、或干扰冷启动对客户端原生断点的识别。
+	if !cfg.DynamicSystemRelocate {
+		envelope.EnsureCacheBreakpoint(ccBody)
+	}
 	openaiReq = nil
 
 	headers := httpx.HeaderMap(c.R.Header)
