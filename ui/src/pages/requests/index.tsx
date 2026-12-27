@@ -131,6 +131,19 @@ export default function RequestsPage() {
   const copyText = (text: string, label: string) => {
     copyToClipboard(text).then((ok) => { if (ok) msg.success(label); else msg.error('复制失败：浏览器禁止访问剪贴板，请手动选中复制'); });
   };
+  const copyRequestAndResponse = () => {
+    if (!detail) return;
+    const hasRequest = !!detail.requestBody;
+    const hasResponse = !!detail.responseBody;
+    if (!hasRequest && !hasResponse) return;
+    const scope = hasRequest && hasResponse
+      ? '请求体和响应体'
+      : hasRequest
+        ? '请求体（响应体暂未记录）'
+        : '响应体（请求体暂未记录）';
+    const truncatedNote = detail.requestBodyTruncated || detail.responseBodyTruncated ? '（截断正文按已保存部分复制）' : '';
+    copyText(formatBodiesForCopy(detail.requestBody, detail.responseBody), `已复制${scope}${truncatedNote}`);
+  };
 
   return (
     <Card variant="borderless" styles={{ body: { padding: '20px 24px' } }}>
@@ -211,7 +224,25 @@ export default function RequestsPage() {
         <Button size="small" disabled={page >= pages} onClick={() => setPage((p) => p + 1)}>›</Button>
       </div>
 
-      <Drawer open={!!detail} onClose={() => setDetail(null)} width={Math.min(680, typeof window !== 'undefined' ? window.innerWidth - 24 : 680)} title={detail ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><ProtocolTag protocol={detail.protocol} /><Mono>{detail.id}</Mono></span> : ''}>
+      <Drawer
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        width={Math.min(680, typeof window !== 'undefined' ? window.innerWidth - 24 : 680)}
+        title={detail ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><ProtocolTag protocol={detail.protocol} /><Mono>{detail.id}</Mono></span> : ''}
+        extra={detail ? (
+          <Button
+            type="primary"
+            size="small"
+            icon={<CopyOutlined />}
+            disabled={!detail.requestBody && !detail.responseBody}
+            onClick={copyRequestAndResponse}
+            title="一键复制已保存的请求体和响应体原文"
+            data-testid="copy-request-response"
+          >
+            复制请求与响应
+          </Button>
+        ) : undefined}
+      >
         {detail && (
           <>
             <Descriptions column={2} size="small" items={[
@@ -279,6 +310,17 @@ export default function RequestsPage() {
 }
 
 function ProtocolPath(p: string) { return p === 'chat' ? '/v1/chat/completions' : p === 'responses' ? '/v1/responses' : '/v1/messages'; }
+
+/** 把请求体和响应体原文合并为一段带分区的纯文本，兼容 JSON 与流式 SSE 正文。 */
+function formatBodiesForCopy(requestBody?: string, responseBody?: string): string {
+  return [
+    '===== 请求体 =====',
+    requestBody || '（未记录）',
+    '',
+    '===== 响应体 =====',
+    responseBody || '（未记录）',
+  ].join('\n');
+}
 
 /** 当前时间范围的文字描述（闭区间；只选了单边时写「≥ / ≤」）。 */
 function rangeLabel(from?: number, to?: number): string {
