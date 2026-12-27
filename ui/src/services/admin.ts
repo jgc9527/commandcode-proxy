@@ -150,6 +150,58 @@ export interface AccessKeysPayload { items: AccessKeyItem[]; count: number; acti
 
 export interface AccessKeyCreateResult { ok: true; key: string; item: AccessKeyItem }
 
+/** Agent 密钥用量限制（周期配额 + RPM） */
+export interface AgentKeyLimits { period: string; maxRequests: number; rpm: number }
+
+/** Agent 密钥单个资源的操作权限（read 必填，write 目前仅 config 使用） */
+export interface AgentKeyResourcePerm { read: boolean; write?: boolean }
+
+/** Agent 密钥数据范围（项目 / 账号字段 / 配置键 / 日志级别 / 请求正文 / 最大行数） */
+export interface AgentKeyDataScope {
+  projects?: string[];
+  accountFields?: string[];
+  configKeys?: string[];
+  logLevels?: string[];
+  includeBodies?: boolean;
+  maxRows?: number;
+}
+
+/** Agent 密钥权限集合：资源权限矩阵 + 数据范围 */
+export interface AgentKeyPermissions { resources: Record<string, AgentKeyResourcePerm>; data: AgentKeyDataScope }
+
+/** Agent 密钥当前周期用量 */
+export interface AgentKeyUsage { window: string; requests: number }
+
+/** Agent 密钥来源 IP 使用记录 */
+export interface AgentKeyIPUse { ip: string; count: number; first: number; last: number }
+
+/** Agent 密钥列表/详情条目（mask 为掩码，完整密钥只在创建/轮换时返回一次） */
+export interface AgentKeyItem {
+  id: string; name: string; mask: string;
+  createdAt: number; updatedAt: number; revokedAt?: number;
+  permissions: AgentKeyPermissions; limits: AgentKeyLimits; usage: AgentKeyUsage;
+  lastUsedAt?: number; lastIP?: string; ips?: AgentKeyIPUse[];
+}
+
+/** Agent 密钥列表响应（projectSlug 为当前项目标识，用于数据范围提示） */
+export interface AgentKeysPayload { items: AgentKeyItem[]; count: number; active: number; projectSlug: string }
+
+/** Agent 操作审计记录（items 按时间倒序） */
+export interface AgentAuditRecord {
+  seq: number; id: string; ts: number; endTs: number; durationMs: number;
+  method: string; path: string; query?: string;
+  resource?: string; action?: string; project?: string;
+  keyId?: string; keyName?: string; keyMask?: string;
+  clientIp?: string; userAgent?: string;
+  status: number; ok: boolean; result: string;
+  errorCode?: string; errorMessage?: string;
+  dataScope?: { resource?: string; maxRows?: number; includeBodies?: boolean; returned?: number };
+  bytesOut: number;
+}
+
+/** Agent 操作审计查询响应 */
+export interface AgentAuditPayload { items: AgentAuditRecord[]; total: number }
+
 export interface AutoUpdatedInfo { version: string; at: number }
 
 export interface UpdateInfo {
@@ -286,6 +338,20 @@ export const api = {
   updateAccessKey: (id: string, body: { name?: string; models?: string[]; limits?: AccessKeyLimits }) => req<{ ok: true; item: AccessKeyItem }>('PUT', `/admin/api/access-keys/${id}`, body),
   deleteAccessKey: (id: string) => req<{ ok: true }>('DELETE', `/admin/api/access-keys/${id}`),
   accessKeyAction: (id: string, action: 'revoke' | 'rotate' | 'reset-usage') => req<{ ok: true; item?: AccessKeyItem; key?: string }>('POST', `/admin/api/access-keys/${id}/${action}`, {}),
+  // Agent 密钥（sk-agt-…，供 AI Agent 访问 /agent/v1/*）
+  agentKeys: () => req<AgentKeysPayload>('GET', '/admin/api/agent-keys'),
+  createAgentKey: (body: { name: string; permissions: AgentKeyPermissions; limits: AgentKeyLimits }) =>
+    req<{ ok: boolean; key: string; item: AgentKeyItem }>('POST', '/admin/api/agent-keys', body),
+  updateAgentKey: (id: string, body: { name?: string; permissions?: AgentKeyPermissions; limits?: AgentKeyLimits }) =>
+    req<{ ok: boolean; item: AgentKeyItem }>('PUT', `/admin/api/agent-keys/${id}`, body),
+  deleteAgentKey: (id: string) => req<{ ok: boolean }>('DELETE', `/admin/api/agent-keys/${id}`),
+  agentKeyAction: (id: string, action: 'revoke' | 'rotate' | 'reset-usage') =>
+    req<{ ok: boolean; item: AgentKeyItem; key?: string }>('POST', `/admin/api/agent-keys/${id}/${action}`, {}),
+  agentAudit: (params: Record<string, string | number | undefined> = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '' && v !== 'all') p.set(k, String(v));
+    return req<AgentAuditPayload>('GET', '/admin/api/agent-audit' + (p.toString() ? '?' + p : ''));
+  },
   // 自更新
   updateInfo: (refresh = false) => req<UpdateInfo>('GET', '/admin/api/update' + (refresh ? '?refresh=1' : '')),
   updateApply: () => req<{ ok: true; targetVersion?: string; alreadyRunning?: boolean }>('POST', '/admin/api/update/apply', {}),

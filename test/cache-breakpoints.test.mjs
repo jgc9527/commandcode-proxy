@@ -412,6 +412,73 @@ test('R10 图片裁剪保留「最新连续后缀」：装不下的中段图之�
   } finally { await s.close(); }
 });
 
+// ── R12：稳定长文中段被随机抽换时保留前后缀、只迁出中段（真实负载驱动） ──
+
+test('R12 chat：大 system 块中间随机抽样时保留前后缀、只迁出中段，后续轮保留块逐字节稳定', async () => {
+  const s = await setup();
+  try {
+    const head = Array.from({ length: 120 }, (_, i) => `Stable rule head line ${i} keep before`).join('\n') + '\n';
+    const tail = Array.from({ length: 120 }, (_, i) => `Stable rule tail line ${i} keep after`).join('\n') + '\n';
+    const base = [{ role: 'user', content: 'q0' }, { role: 'assistant', content: 'a0' }, { role: 'user', content: 'u1' }];
+    const mk = (mid, extra) => ({
+      model: 'm', stream: true,
+      messages: [{ role: 'system', content: head + mid + tail }, ...base, ...extra],
+    });
+    const t1 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick A\n', []));
+    assert.equal(t1.params.system[0].text, head + '### PLOT random pick A\n' + tail, '冷启动首轮大块保持原样作为基线');
+
+    const t2 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick B\n', [
+      { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
+    ]));
+    assert.equal(t2.params.system[0].text, head + tail, '第 2 轮保留换行对齐的公共前缀 + 公共后缀，只迁出中间变化段');
+    assert.ok(JSON.stringify(t2.params.messages).includes('### PLOT random pick B'), '迁出的中段作为末尾 user 消息持久重放');
+
+    const t3 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick C\n', [
+      { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
+      { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' },
+    ]));
+    assert.equal(t3.params.system[0].text, head + tail, '后续轮保留块逐字节稳定');
+    const prev = t2.params.messages.map(m => JSON.stringify(m));
+    assert.deepEqual(t3.params.messages.slice(0, prev.length).map(m => JSON.stringify(m)), prev,
+      '上一轮 wire messages 必须是本轮严格前缀（否则上一轮完整前缀缓存无法命中）');
+  } finally { await s.close(); }
+});
+
+test('R13 chat：长历史 user 消息（世界书/设定卡）中间随机抽样时保留前后缀、只迁出中段', async () => {
+  const s = await setup();
+  try {
+    const head = Array.from({ length: 200 }, (_, i) => `Lorebook stable head entry ${i} keep`).join('\n') + '\n';
+    const tail = Array.from({ length: 200 }, (_, i) => `Lorebook stable tail entry ${i} keep`).join('\n') + '\n';
+    const mk = (mid, extra) => ({
+      model: 'm', stream: true,
+      messages: [
+        { role: 'user', content: 'stable opener question' },
+        { role: 'user', content: head + mid + tail },
+        { role: 'assistant', content: 'a0' }, { role: 'user', content: 'u1' },
+        ...extra,
+      ],
+    });
+    const t1 = await wire(s, '/v1/chat/completions', mk('random entry ALPHA\n', []));
+    assert.equal(textParts(t1.params.messages[1])[0].text, head + 'random entry ALPHA\n' + tail,
+      '首轮只记录基线，不改写长历史消息');
+
+    const t2 = await wire(s, '/v1/chat/completions', mk('random entry BETA\n', [
+      { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
+    ]));
+    assert.equal(textParts(t2.params.messages[1])[0].text, head + tail, '第 2 轮长消息保留稳定前后缀，只迁出中间变化段');
+    assert.ok(textParts(lastMsg(t2.params)).some(p => p.text.includes('random entry BETA')), '迁出中段追加在末尾');
+
+    const t3 = await wire(s, '/v1/chat/completions', mk('random entry GAMMA\n', [
+      { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
+      { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' },
+    ]));
+    assert.equal(textParts(t3.params.messages[1])[0].text, head + tail, '后续轮长消息保留文本逐字节稳定');
+    const prev = t2.params.messages.map(m => JSON.stringify(m));
+    assert.deepEqual(t3.params.messages.slice(0, prev.length).map(m => JSON.stringify(m)), prev,
+      '上一轮 wire messages 必须是本轮严格前缀（含消息改写与持久重放片段）');
+  } finally { await s.close(); }
+});
+
 test('R11 messages：客户端 messages 里的 role:system（Claude Code # Environment 等）不再丢失，原位置转成 user 保留', async () => {
   const s = await setup();
   try {

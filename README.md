@@ -4,6 +4,7 @@ Command Code API 反代 + WebUI 控制台（v2）。兼容 OpenAI Chat Completio
 
 - **控制面 WebUI**（`/ui/`）：总览（数据流信号轨 + KPI + Token 用量 + 实时请求）、账号（Command Code 账号绑定）、请求、密钥与设备指纹、模型、日志、配置（热生效）、接入指南、登录
 - **管理面 API**（`/admin/api/*`）：单管理员令牌 + HttpOnly Cookie 会话，无 CORS 通配
+- **AI Agent 专属接口**（`/agent/v1/*`）：独立 Agent 密钥 `sk-agt-…`（与代理访问密钥 `sk-ccp-…` 完全隔离）、资源×操作权限矩阵 + 数据范围裁剪 + 周期配额 / RPM 限制，所有调用写入 Agent 操作审计日志（`<CCP_ROOT>/agent-audit.jsonl`）；控制台新增「Agent 密钥」页（`/agent-keys`）
 - **遥测**：请求记录持久化到 SQLite 数据库 `<CCP_ROOT>/requests.db`（纯 Go 驱动 modernc.org/sqlite，WAL；元数据 + 请求体/响应体各最多 64 KB（可配）+ 密钥明文，列表/SSE 只给摘要，详情 `GET /admin/api/requests/:id` 返回完整记录；保留条数 / 容量 / 正文捕获上限在「设置 → 请求记录」中配置，超出时淘汰最旧记录）、日志环（1000 行，不落盘）、SSE `/admin/api/events`
 - **运行时配置**：改配置立即写回 `config.json` 并热生效（仅 host/port 需重启）
 - **Go 后端 + 单文件可执行**：后端是 Go（`backend/`，唯一第三方依赖是纯 Go 的 SQLite 驱动 `modernc.org/sqlite`，无 CGO），前端构建产物用 `go:embed` 内嵌，`go build` 交叉编译成**一个静态二进制**（Linux x64 / arm64、Windows x64、macOS arm64）
@@ -79,7 +80,8 @@ ccp-console/
 │     ├─ translate/          # common / openai / anthropic / responses 翻译器
 │     ├─ websearch/
 │     ├─ handlers/           # chat / messages / responses / models + WrapHandler 遥测
-│     └─ admin/              # auth（令牌+Cookie 会话）、routes（/admin/api/*）、static（UI 托管）
+│     ├─ agentkeys/ agentaudit/ agentapi/  # Agent 密钥、操作审计（环形缓冲+JSONL）、/agent/v1/* 网关
+│     └─ admin/              # auth（令牌+Cookie 会话）、routes（/admin/api/*）、agentkeys（Agent 密钥管理面）、static（UI 托管）
 ├─ ui/                       # Ant Design Pro v6 裁剪：Umi Max 4.7 + antd 6.6 + ProComponents 3.1 + antd-style 4
 │  ├─ config/{config,routes,defaultSettings}.ts
 │  └─ src/{app.tsx,access.ts,services/admin.ts,hooks/useAdminEvents.ts,components/SignalRail.tsx,components/kit.tsx,pages/*}
@@ -103,7 +105,7 @@ ccp-console/
 | `cliMode` / `cliSessionMode` | `CC_CLI_MODE` / `CC_CLI_SESSION_MODE` | `agent` / `interactive` | 信封 / lifecycle 的 mode |
 | `emptySystemPlaceholder` | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | 无 system 时发空格占位 |
 | `chatSessionFallback` | `CC_CHAT_STABLE_SESSION_FALLBACK` | `true` | 无显式会话键时用稳定锚点（首块 system 前 256 字节 + 首条 user）派生回退 session；设为 `false` 回滚旧的整段 system 哈希 |
-| `dynamicSystemRelocate` | `CC_DYNAMIC_SYSTEM_RELOCATE` | `true` | 把逐轮变化的动态 system 尾段移出 `params.system` 并按原轮次位置持久重放为 user 消息（含首轮冷启动剥离与 New API 合并单块 LCP 尾切），保证上一轮 prompt 是本轮严格前缀（实测否则 GPT 系列命中率为 0 或随对话衰减） |
+| `dynamicSystemRelocate` | `CC_DYNAMIC_SYSTEM_RELOCATE` | `true` | 把逐轮变化的动态内容移出 `params.system` / 长历史 user 消息并按原轮次位置持久重放为 user 消息（小块整块迁出、大块与长消息保留换行对齐的公共前缀+公共后缀只迁出中间变化段、New API 合并单块 LCP 尾切），保证上一轮 prompt 是本轮严格前缀（实测否则 GPT 系列命中率为 0 或随对话衰减） |
 | `cacheBreakpointCap` | `CC_CACHE_BREAKPOINT_CAP` | `true` | 缓存断点总数封顶 4，超限时优先裁掉最旧的消息级断点 |
 | `sessionUUIDNormalize` | `CC_SESSION_UUID_NORMALIZE` | `true` | 把非 UUID 的会话标识（含 `metadata.user_id` JSON、自定义 `prompt_cache_key`）归一化为稳定 UUID，同时写入 `x-session-id` 与 `threadId` |
 | `webSearch` | `CC_WEB_SEARCH` | `false` | 代执行 Anthropic `web_search_20250305` |
@@ -152,6 +154,7 @@ ccp-console/
 - `GET /admin/api/keys` · `DELETE /admin/api/keys/:hash`
 - `GET /admin/api/models[?plan=all|go|goat|pro|provider|max][&available=1]` · `POST /admin/api/models/refresh`：目录 + `plan`（当前套餐与来源 `subscription | credits | override | unknown`）+ `tiers` + 每个模型的 `tier / tierLabel / tierKnown / free / available` + `counts{total,available,unknown}`；`plan=` 仅用于预览不改写当前套餐
 - `GET /admin/api/access-keys` · `POST /admin/api/access-keys {name,models,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/access-keys/:id` · `POST /admin/api/access-keys/:id/{revoke,rotate,reset-usage}`：代理访问密钥管理（列表只给掩码，含用量、限制、最近 IP 与 IP 历史）
+- `GET /admin/api/agent-keys` · `POST /admin/api/agent-keys {name,permissions,limits}`（响应里的 `key` 仅此一次）· `GET|PUT|DELETE /admin/api/agent-keys/:id` · `POST /admin/api/agent-keys/:id/{revoke,rotate,reset-usage}` · `GET /admin/api/agent-audit`：Agent 专属密钥管理（`sk-agt-…` / `agk_…`，列表只给掩码）与 Agent 操作审计日志查询（过滤参数见「AI Agent 专属接口」）
 - `GET /admin/api/update[?refresh=1]` · `GET /admin/api/update/status` · `POST /admin/api/update/apply` · `POST /admin/api/update/ack`：自更新检测（当前/最新版本、更新说明、平台资产、canApply、错误）、进度（downloading / verifying / applying / restarting / done / error；`auto` 标记是否由自动更新触发）与执行（下载 → SHA-256 校验 → 替换可执行文件 → 重启）。`GET /admin/api/update` 另返回后台策略与提示标记：`checkIntervalMs`（生效的后台检查间隔，`0` = 已关闭）、`autoUpdate`（是否开启自动更新，`CC_UPDATE_DISABLE` 时为 `false`）、`snoozeMinutes`（「稍后提醒」分钟数）、`applying`（当前是否有更新任务进行中，有则为 `true`）、`autoUpdated{version,at}`（已自动更新待提示，仅存在时返回）；`POST /admin/api/update/apply` 幂等——已有更新任务进行中（例如自动更新正在下载）时返回 `200 {ok:true, alreadyRunning:true, targetVersion}`，不启动第二个任务也不报错，前端直接附着到进度轮询；`POST /admin/api/update/ack` 清除 `autoUpdated` 提示标记（写回 `update-state.json`）并返回 `{ok:true}`
 - `GET /admin/api/config` · `PUT /admin/api/config`（校验 → 原子写 config.json（保留未知字段 + .bak）→ 热应用）
 - `GET /admin/api/logs[?level=&limit=&before=]` · `GET /admin/api/logs/download`
@@ -240,6 +243,90 @@ ccp-console/
 - 错误语义：超限 429（`quota_exceeded` / `rpm_exceeded` + `Retry-After`）；模型不在白名单 403（`model_not_allowed`）；无效/撤销 401（`invalid_api_key` / `key_revoked`）；未绑定 Command Code 账号时使用访问密钥 503（`no_account`）。`/v1/messages` 用 Anthropic 错误形状，其余用 OpenAI 形状。
 - 客户端示例：`curl http://127.0.0.1:3050/v1/chat/completions -H "Authorization: Bearer sk-ccp-…" -H "Content-Type: application/json" -d '{…}'`。
 
+## AI Agent 专属接口（`/agent/v1/*`）
+
+为 AI Agent 提供最小权限的只读 / 受限写接口：使用独立的 Agent 密钥 `sk-agt-…`（ID `agk_…`），与代理访问密钥 `sk-ccp-…` 完全隔离。控制台「Agent 密钥」页（`/agent-keys`）负责签发、管理与查看操作日志。
+
+### 密钥格式与鉴权
+
+- 凭据：`Authorization: Bearer sk-agt-…` 或 `x-api-key: sk-agt-…`；`/admin/api/*` 仍只接受控制台会话或 `adminToken`。
+- 类型隔离：`sk-ccp-…` 访问 `/agent/v1/*` → 401 `wrong_key_type`；`sk-agt-…` 访问 `/v1/*` → 401；无效 / 已撤销的 Agent 密钥分别返回 401 `invalid_api_key` / `key_revoked`，未携带凭据返回 401 `missing_api_key`。
+- 持久化：`<CCP_ROOT>/agent-keys.json`（只存 SHA-256 哈希与掩码 `sk-agt-xxxx…xxxx`，完整密钥仅在创建 / 轮换响应中返回一次；原子写 + `.bak`，文件权限 0600）。
+- 限额：`limits = { period: "total" | "daily" | "monthly", maxRequests, rpm }`（`0` = 不限；RPM 为 60 秒滑动窗口）；超限返回 429 + `Retry-After`（`quota_exceeded` / `rpm_exceeded`）。
+
+### 权限模型
+
+- `resources`：可授权资源 `project` / `account` / `models` / `config` / `logs` / `requests` / `audit`，每项 `{ "read": bool, "write"?: bool }`，仅 `config` 支持 `write`；未授予的资源一律拒绝（默认拒绝）。
+- `data`（数据范围）：`projects`（空 = 仅当前项目 `projectSlug`；`["*"]` = 全部/当前；否则为项目白名单）、`accountFields`（`basic | plan | credits | usage | todayUsage`，空 = 仅 `basic`）、`configKeys`（空 = 全部非敏感键；非空 = 白名单）、`logLevels`（`debug | info | warn | error`，空 = 全部；越界查询 403 `scope_violation`）、`includeBodies`（默认 `false`，请求详情是否返回请求 / 响应正文）、`maxRows`（默认 100，上限 500，列表 `limit` 自动收敛）。
+
+创建 Agent 密钥（`POST /admin/api/agent-keys`）请求体示例：
+
+```json
+{
+  "name": "code-review-agent",
+  "permissions": {
+    "resources": {
+      "project": { "read": true },
+      "models": { "read": true },
+      "config": { "read": true, "write": true },
+      "logs": { "read": true },
+      "requests": { "read": true }
+    },
+    "data": {
+      "projects": ["*"],
+      "accountFields": ["basic", "plan"],
+      "configKeys": ["logLevel", "webSearch", "modelPlanFilter"],
+      "logLevels": ["warn", "error"],
+      "includeBodies": false,
+      "maxRows": 50
+    }
+  },
+  "limits": { "period": "daily", "maxRequests": 2000, "rpm": 60 }
+}
+```
+
+### 接口
+
+统一响应 `{ok:true,data,meta:{requestId,ts,project}}`；错误 `{error:{message,type,code},meta}`；所有响应带 `X-Agent-Request-Id` 头。
+
+| 方法与路径 | 所需权限 | 说明 |
+|---|---|---|
+| `GET /agent/v1/project` | `project` / read | 精简项目总览（项目标识、模型、请求数、账号摘要等） |
+| `GET /agent/v1/overview` | `project` / read | 总览载荷；无 `account` 权限时移除 `account`，有则按 `accountFields` 裁剪 |
+| `GET /agent/v1/account` | `account` / read | 账号摘要，按 `accountFields` 裁剪 |
+| `GET /agent/v1/models` | `models` / read | 模型目录，支持 `?plan=&available=1` |
+| `GET /agent/v1/config` | `config` / read | 配置快照，按 `configKeys` 裁剪；密钥类字段保持脱敏 |
+| `POST /agent/v1/config` | `config` / write | 仅允许白名单键：`logLevel`、`webSearch`、`webSearchTimeoutMs`、`zdr`、`upstreamRetryMax`、`upstreamRetryBaseMs`、`modelPlanFilter`、`modelPlanOverride`、`dynamicSystemRelocate`、`cacheBreakpointCap`、`sessionUUIDNormalize`、`chatSessionFallback`、`emptySystemPlaceholder`、`streamIdleMs`、`nonstreamIdleMs`、`firstTokenTimeoutMs`、`maxInflight`、`requestLogMaxCount`、`requestLogMaxMb`、`requestLogBodyMaxKb`；越权 / 白名单外 403 `scope_violation`，校验失败 400 `config_update_rejected` |
+| `GET /agent/v1/logs` | `logs` / read | 日志查询：`level`、`limit`、`before` |
+| `GET /agent/v1/requests` | `requests` / read | 请求记录摘要：`protocol`、`outcome`、`model`、`q`、`limit`、`before`、`from`、`to` |
+| `GET /agent/v1/requests/{id}` | `requests` / read | 单条请求详情；始终移除 `apiKey` / `upstreamKey`，仅 `includeBodies=true` 时返回请求 / 响应正文 |
+| `GET /agent/v1/audit-logs` | `audit` / read | Agent 操作审计日志查询（见下） |
+
+错误码：401 `missing_api_key` / `invalid_api_key` / `key_revoked` / `wrong_key_type`；403 `resource_not_allowed` / `action_not_allowed` / `project_not_allowed` / `scope_violation`；404 `not_found`；405 `method_not_allowed`；429 `quota_exceeded` / `rpm_exceeded`；400 `invalid_request` / `config_update_rejected`。
+
+### 操作日志（审计）
+
+- 所有 `/agent/v1/*` 请求（成功、越权、鉴权失败、限流、404、405）都会记录：`seq / id（ag_+16hex）/ ts / endTs / durationMs / method / path / query / resource / action / project / keyId / keyName / keyMask / clientIp / userAgent / status / ok / result（ok | denied | rate_limited | error）/ errorCode / errorMessage / dataScope{resource,maxRows,includeBodies,returned} / bytesOut`。
+- 存储：内存环形缓冲保留最近 2000 条，并追加写入 `<CCP_ROOT>/agent-audit.jsonl`；启动时加载最近 2000 条，文件累计行数超过 2 倍上限时原子重写只保留最近 2000 条。写失败不影响主请求；不记录完整密钥与请求 / 响应正文。
+- 查询：`GET /agent/v1/audit-logs`（需 `audit` / read）与 `GET /admin/api/agent-audit`（需控制台认证）；过滤参数 `keyId / resource / action / result / status / project / from / to / q / before / limit`（`limit` 默认 100、上限 500），返回 `{items,total}`。
+
+### 管理面 API
+
+- `GET /admin/api/agent-keys` → `{items,count,active,projectSlug}`
+- `POST /admin/api/agent-keys` `{name, permissions, limits}` → `{ok,key,item}`（`key` 仅此一次）
+- `GET/PUT/DELETE /admin/api/agent-keys/{id}`；`POST /admin/api/agent-keys/{id}/{revoke|rotate|reset-usage}`（轮换响应返回新 `key`，旧密钥立即失效）
+- `GET /admin/api/agent-audit`：Agent 操作审计查询（过滤参数同上）
+- 以上均需控制台认证，写请求同源校验。
+
+### 客户端示例
+
+```bash
+curl -H "Authorization: Bearer sk-agt-..." http://127.0.0.1:3050/agent/v1/project
+curl -H "x-api-key: sk-agt-..." http://127.0.0.1:3050/agent/v1/requests?limit=20
+```
+
+控制台「Agent 密钥」页（`/agent-keys`）复用现有密钥页框架，含「Agent 密钥」与「操作日志」两个 Tab：资源×操作权限矩阵、数据范围配置、用量限制预设、创建 / 轮换后的完整密钥与 curl 示例弹窗、详情抽屉。
+
 ## 自更新（检测 → 下载 → 重启）
 
 控制台会定期检查 GitHub Release（默认 `jgc9527/commandcode-proxy`）。发现新版本时，登录后的任意页面会自动弹出更新窗口（每个版本只自动弹一次；也可在「配置 · 版本与更新」手动检查）：
@@ -276,7 +363,7 @@ ccp-console/
 npm run build:ui     # npm --prefix ui ci && npm --prefix ui run build   → ui/dist
 npm run embed        # ui/dist → backend/cmd/ccp-console/ui-dist（bundle.json）
 npm run build:bin    # 需要 Go：交叉编译 → dist-bin/ccp-console-{linux-x64,linux-arm64,windows-x64.exe,darwin-arm64}
-npm test             # node --test test/*.test.mjs（启动 Go 二进制 + loopback mock 上游，无需真 key；含 SQLite 持久化与限制测试）
+npm test             # node --test test/*.test.mjs（启动 Go 二进制 + loopback mock 上游，无需真 key；含 SQLite 持久化与限制测试、Agent 密钥与接口测试）
 # 测试前先构建测试用二进制：
 go -C backend build -o bin/ccp-console ./cmd/ccp-console
 ```

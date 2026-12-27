@@ -37,6 +37,8 @@ var (
 	keyHashRe      = regexp.MustCompile(`^/admin/api/keys/([a-f0-9]{8,16})$`)
 	accessKeyRe    = regexp.MustCompile(`^/admin/api/access-keys/(ak_[a-f0-9]{8})$`)
 	accessKeyActRe = regexp.MustCompile(`^/admin/api/access-keys/(ak_[a-f0-9]{8})/(revoke|rotate|reset-usage)$`)
+	agentKeyRe     = regexp.MustCompile(`^/admin/api/agent-keys/(agk_[a-f0-9]{8})$`)
+	agentKeyActRe  = regexp.MustCompile(`^/admin/api/agent-keys/(agk_[a-f0-9]{8})/(revoke|rotate|reset-usage)$`)
 )
 
 func rssMB() int {
@@ -294,6 +296,27 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		default:
 			httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
 		}
+	case path == "/admin/api/agent-keys" && method == "GET":
+		handleAgentKeysList(w, r)
+	case path == "/admin/api/agent-keys" && method == "POST":
+		handleAgentKeyCreate(w, r)
+	case path == "/admin/api/agent-audit" && method == "GET":
+		handleAgentAudit(w, r, q)
+	case agentKeyActRe.MatchString(path) && method == "POST":
+		m := agentKeyActRe.FindStringSubmatch(path)
+		handleAgentKeyAction(w, r, m[1], m[2])
+	case agentKeyRe.MatchString(path):
+		m := agentKeyRe.FindStringSubmatch(path)
+		switch method {
+		case "GET":
+			handleAgentKeyGet(w, r, m[1])
+		case "PUT":
+			handleAgentKeyUpdate(w, r, m[1])
+		case "DELETE":
+			handleAgentKeyDelete(w, r, m[1])
+		default:
+			httpx.SendJSON(w, 405, map[string]any{"error": "Method Not Allowed"})
+		}
 	case path == "/admin/api/keys" && method == "GET":
 		cfg := config.Get()
 		httpx.SendJSON(w, 200, map[string]any{"items": keystore.List(), "maxInflight": cfg.MaxInflight})
@@ -307,7 +330,7 @@ func Handle(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		logging.Log("info", "Key state reset via admin", map[string]any{"keyPrefix": key})
 		httpx.SendJSON(w, 200, map[string]any{"ok": true})
 	case path == "/admin/api/models" && method == "GET":
-		httpx.SendJSON(w, 200, buildModelsPayload(q))
+		httpx.SendJSON(w, 200, BuildModelsPayload(q))
 	case path == "/admin/api/models/refresh" && method == "POST":
 		apiKey := ""
 		if m := regexp.MustCompile(`user_[a-zA-Z0-9_-]+`).FindString(r.Header.Get("Authorization")); m != "" {
@@ -508,9 +531,9 @@ func handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// buildModelsPayload 构造 /admin/api/models 响应：目录 + 当前套餐 + 每个模型的最低套餐/可用性标注。
+// BuildModelsPayload 构造 /admin/api/models 响应：目录 + 当前套餐 + 每个模型的最低套餐/可用性标注。
 // 查询参数：?plan=all|go|goat|pro|provider|max 预览指定套餐；?available=1 只返回可用模型。
-func buildModelsPayload(q url.Values) map[string]any {
+func BuildModelsPayload(q url.Values) map[string]any {
 	cfg := config.Get()
 	// 打开「模型」页时若目录缺失或已过期，主动拉取一次（端点公开，无需账号密钥）。
 	if cfg.UseProviderModels {

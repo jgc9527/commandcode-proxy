@@ -52,6 +52,14 @@ export default [
     component: './keys',
   },
   {
+    path: '/agent-keys',
+    name: 'agentKeys',
+    icon: 'robot',
+    access: 'canAdmin',
+    // 目录名 agent-keys（非 models），不会触发 Umi model 插件
+    component: './agent-keys',
+  },
+  {
     path: '/models',
     name: 'models',
     icon: 'appstore',

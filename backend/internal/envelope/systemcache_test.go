@@ -1,6 +1,7 @@
 package envelope
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -40,7 +41,125 @@ func sysTexts(body map[string]any) []string {
 func resetConvStore() {
 	convMu.Lock()
 	convStore = map[string]*convState{}
+	msgBaselineBytes = 0
 	convMu.Unlock()
+}
+
+// TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail 验证大 system 块中间被随机抽换时：
+// 保留换行对齐的公共前缀 + 公共后缀、只迁出中间变化段，且后续轮保留块逐字节稳定、重复中段不重复追加。
+func TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail(t *testing.T) {
+	resetConvStore()
+	head := strings.Repeat("稳定设定行 stable rule line\n", 120)
+	tail := strings.Repeat("稳定规则尾部 stable tail line\n", 120)
+	block := func(mid string) string { return head + mid + tail }
+	mk := func(mid string, extraTurns int) map[string]any {
+		msgs := []map[string]any{userMsg("q1")}
+		for i := 0; i < extraTurns; i++ {
+			msgs = append(msgs, map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "a"}}}, userMsg("q"))
+		}
+		return buildTestBody([]string{"short sys", block(mid)}, msgs)
+	}
+
+	// 首轮冷启动：无法判断哪段是随机的，大块保持原样作为基线
+	t1 := mk("随机段落 A random pick one\n", 0)
+	RelocateDynamicSystem(t1, "mid-sys")
+	if got := sysTexts(t1)[1]; got != block("随机段落 A random pick one\n") {
+		t.Fatalf("冷启动首轮不应改动大块，got len %d", len(got))
+	}
+
+	// 第 2 轮：保留稳定前后缀，只迁出中间变化段
+	t2 := mk("随机段落 B random pick two\n", 1)
+	if n := RelocateDynamicSystem(t2, "mid-sys"); n == 0 {
+		t.Fatal("第 2 轮应识别并迁出中间变化段")
+	}
+	if got := sysTexts(t2)[1]; got != head+tail {
+		t.Fatalf("保留块应为换行对齐的公共前缀+公共后缀，got len %d want %d", len(got), len(head+tail))
+	}
+
+	// 第 3 轮换新随机中段：保留块必须逐字节稳定（否则 system 前缀缓存仍会断）
+	t3 := mk("随机段落 C random pick three\n", 2)
+	RelocateDynamicSystem(t3, "mid-sys")
+	if got := sysTexts(t3)[1]; got != head+tail {
+		t.Fatalf("后续轮保留块必须逐字节稳定，got len %d", len(got))
+	}
+	if n := len(t3["params"].(map[string]any)["messages"].([]any)); n <= len(t2["params"].(map[string]any)["messages"].([]any)) {
+		t.Fatalf("新中段应追加为末尾消息，t2 msgs=%d t3 msgs=%d", len(t2["params"].(map[string]any)["messages"].([]any)), n)
+	}
+
+	// 第 4 轮客户端原样重发第 3 轮的同一中段（仅新增对话轮次）：不得重复追加同一片段
+	t4 := mk("随机段落 C random pick three\n", 3)
+	RelocateDynamicSystem(t4, "mid-sys")
+	m3 := len(t3["params"].(map[string]any)["messages"].([]any))
+	m4 := len(t4["params"].(map[string]any)["messages"].([]any))
+	if m4 != m3+2 {
+		t.Fatalf("同一中段重发不应新增迁出消息：t3=%d t4=%d（期望仅新增一轮 assistant+user）", m3, m4)
+	}
+}
+
+// TestLongUserMessageMiddleCutAndPrefixStability 验证长历史用户消息中间被随机抽换时：
+// 保留稳定前后缀、只迁出中间变化段，且上一轮 wire messages 是本轮严格前缀、重试幂等。
+func TestLongUserMessageMiddleCutAndPrefixStability(t *testing.T) {
+	resetConvStore()
+	head := strings.Repeat("世界书稳定条目 stable lorebook line\n", 200)
+	tail := strings.Repeat("设定尾部稳定条目 stable tail lore\n", 200)
+	block := func(mid string) string { return head + mid + tail }
+	mk := func(mid string, extraTurns int) map[string]any {
+		msgs := []map[string]any{userMsg(block(mid))}
+		for i := 0; i < extraTurns; i++ {
+			msgs = append(msgs, map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "ok"}}}, userMsg("next"))
+		}
+		return buildTestBody([]string{"sys"}, msgs)
+	}
+
+	// 首轮只记录基线，不改写消息（长消息在历史中，后面还有最新输入）
+	t1 := mk("随机条目 alpha\n", 1)
+	RelocateDynamicSystem(t1, "mid-msg")
+	if got, _ := userMessageText(t1["params"].(map[string]any)["messages"].([]any)[0].(map[string]any)); got != block("随机条目 alpha\n") {
+		t.Fatal("首轮不应改写长消息")
+	}
+
+	// 第 2 轮：保留前后缀，中段迁出到末尾 user 消息
+	t2 := mk("随机条目 beta\n", 2)
+	RelocateDynamicSystem(t2, "mid-msg")
+	msgs2 := t2["params"].(map[string]any)["messages"].([]any)
+	got2, _ := userMessageText(msgs2[0].(map[string]any))
+	if got2 != head+tail {
+		t.Fatalf("第 2 轮长消息应保留稳定前后缀，got len %d want %d", len(got2), len(head+tail))
+	}
+	last2 := msgs2[len(msgs2)-1].(map[string]any)
+	if txt, _ := userMessageText(last2); !strings.Contains(txt, "随机条目 beta") {
+		t.Fatalf("迁出的随机中段应追加在末尾，got %q", txt)
+	}
+
+	// 第 3 轮换新中段：上一轮 wire messages 必须是本轮严格前缀（含消息改写与持久重放片段）
+	t3 := mk("随机条目 gamma\n", 3)
+	RelocateDynamicSystem(t3, "mid-msg")
+	msgs3 := t3["params"].(map[string]any)["messages"].([]any)
+	if len(msgs3) <= len(msgs2) {
+		t.Fatalf("第 3 轮应比第 2 轮更长：%d vs %d", len(msgs3), len(msgs2))
+	}
+	for i := range msgs2 {
+		a, _ := json.Marshal(msgs2[i])
+		b, _ := json.Marshal(msgs3[i])
+		if string(a) != string(b) {
+			t.Fatalf("第 %d 条消息与上一轮不一致，前缀缓存会断", i)
+		}
+	}
+
+	// 重试同一 body 必须得到完全相同的信封（不重复追加、消息改写原样重放）
+	t3r := mk("随机条目 gamma\n", 3)
+	RelocateDynamicSystem(t3r, "mid-msg")
+	msgs3r := t3r["params"].(map[string]any)["messages"].([]any)
+	if len(msgs3r) != len(msgs3) {
+		t.Fatalf("重试不得重复追加：%d vs %d", len(msgs3r), len(msgs3))
+	}
+	for i := range msgs3 {
+		a, _ := json.Marshal(msgs3[i])
+		b, _ := json.Marshal(msgs3r[i])
+		if string(a) != string(b) {
+			t.Fatalf("重试第 %d 条消息不一致", i)
+		}
+	}
 }
 
 func TestColdMoveDynamicTailAndPersistReplay(t *testing.T) {

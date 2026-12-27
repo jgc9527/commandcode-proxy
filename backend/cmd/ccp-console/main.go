@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"ccp-console/internal/admin"
+	"ccp-console/internal/agentapi"
+	"ccp-console/internal/agentaudit"
+	"ccp-console/internal/agentkeys"
 	"ccp-console/internal/config"
 	"ccp-console/internal/handlers"
 	"ccp-console/internal/httpx"
@@ -45,6 +48,8 @@ func main() {
 	root := resolveRoot()
 	createdAdminToken := config.Init(root)
 	proxykeys.Init(root)
+	agentkeys.Init(root)
+	agentaudit.Init(root)
 	telemetry.Init(root)
 	update.Init()
 	cfg := config.Get()
@@ -223,6 +228,12 @@ func route(w http.ResponseWriter, r *http.Request) {
 	// 管理面：不发 CORS 通配头
 	if strings.HasPrefix(path, "/admin/api/") {
 		admin.Handle(w, r, r.URL)
+		return
+	}
+
+	// Agent 专属接口：/agent/v1/*（使用独立 sk-agt-… 密钥鉴权，不发 CORS 通配头）
+	if path == "/agent/v1" || strings.HasPrefix(path, "/agent/v1/") {
+		agentapi.Handle(w, r)
 		return
 	}
 
