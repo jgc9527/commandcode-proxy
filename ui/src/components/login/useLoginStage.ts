@@ -52,16 +52,19 @@ export function useLoginStage() {
   const busyRef = useRef(false);
   const [leaving, setLeaving] = useState(false);
   const [fading, setFading] = useState(false);
+  // ready：粒子画布已完成首帧绘制。登录卡片/网格等页面内容在 ready 之前保持隐藏，
+  // 保证“页面显示”与“粒子出现”在同一帧完成，不会先看到页面再等粒子补上。
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) { setReady(true); return; }
     const isDark = () => {
       try { return localStorage.getItem('ccp-theme') === 'dark'; } catch { return false; }
     };
     const fx = createParticleFx({ canvas, isDark });
     fxRef.current = fx;
-    if (!fx) return; // 无 WebGL：舞台退化为静态网格背景 + 卡片
+    if (!fx) { setReady(true); return; } // 无 WebGL：舞台退化为静态网格背景 + 卡片
 
     const loop = (now: number) => {
       if (!startedAtRef.current) startedAtRef.current = now;
@@ -76,6 +79,9 @@ export function useLoginStage() {
     fx.setBgSpawnFrom({ left: w / 2 - 190, top: h / 2 - 200, right: w / 2 + 190, bottom: h / 2 + 200 });
     startedAtRef.current = 0;
     cancelAnimationFrame(rafRef.current);
+    // 先同步渲染首帧再揭示舞台：setReady 触发的重渲染与首帧在同一帧提交给合成器。
+    fx.render(0);
+    setReady(true);
     rafRef.current = requestAnimationFrame(loop);
 
     const onResize = () => { if (!busyRef.current) fx.resize(); };
@@ -141,5 +147,5 @@ export function useLoginStage() {
     });
   };
 
-  return { canvasRef, cardRef, leaving, fading, busyRef, leaveTo };
+  return { canvasRef, cardRef, leaving, fading, ready, busyRef, leaveTo };
 }

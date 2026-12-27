@@ -3,6 +3,7 @@ import { Alert, Button, Card, Descriptions, Modal, Progress, Spin, Tag, theme } 
 import { CloudDownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type UpdateInfo, type UpdateStatus } from '@/services/admin';
+import { isStageTransitioning, subscribeStageTransition } from '@/components/login/LoginStage';
 import { useUpdater } from './useUpdater';
 
 const PHASE_TEXT: Record<string, string> = {
@@ -147,6 +148,8 @@ export const UpdateNoticeHost: React.FC = () => {
   const { initialState } = useModel('@@initialState');
   const authed = !!initialState?.currentUser?.authenticated;
   const { info, check } = useUpdater(authed);
+  // 登录成功后的粒子过渡期间不弹出更新提示：等舞台卸载、主页面完成绘制后再提示。
+  const [stageBusy, setStageBusy] = useState(() => isStageTransitioning());
   const [mode, setMode] = useState<NoticeMode>('none');
   const timerRef = useRef<number | null>(null);
   const evaluateRef = useRef<() => void>(() => {});
@@ -170,7 +173,7 @@ export const UpdateNoticeHost: React.FC = () => {
 
   const evaluate = useCallback(() => {
     clearTimer();
-    if (!authed) { setMode('none'); return; }
+    if (!authed || stageBusy) { setMode('none'); return; }
     const now = Date.now();
     const autoVersion = info?.autoUpdated?.version;
     if (autoVersion && storageGet(AUTO_ACK_PREFIX + autoVersion) !== '1') {
@@ -196,10 +199,11 @@ export const UpdateNoticeHost: React.FC = () => {
       return;
     }
     setMode('none');
-  }, [authed, info, clearTimer, schedule]);
+  }, [authed, stageBusy, info, clearTimer, schedule]);
 
   evaluateRef.current = evaluate;
 
+  useEffect(() => subscribeStageTransition(() => setStageBusy(isStageTransitioning())), []);
   useEffect(() => { evaluate(); }, [evaluate]);
   useEffect(() => () => clearTimer(), [clearTimer]);
 

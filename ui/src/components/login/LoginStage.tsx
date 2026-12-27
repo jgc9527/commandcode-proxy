@@ -8,6 +8,31 @@ import { loginPath, safeRedirect, stripBase } from '@/utils/route';
 import { useLoginStage } from './useLoginStage';
 
 /**
+ * 登录粒子过渡门控：登录成功后的粒子过渡期间，全局更新弹窗等浮层必须延后出现，
+ * 等粒子拼装完成、舞台卸载且主页面完成绘制后再弹出（UpdateNotice 订阅此状态）。
+ */
+let stageTransitioning = false;
+const stageGateListeners = new Set<() => void>();
+
+/** 返回当前是否处于登录成功后的粒子过渡中 */
+export function isStageTransitioning(): boolean {
+  return stageTransitioning;
+}
+
+/** 订阅过渡门控状态变化，返回取消订阅函数 */
+export function subscribeStageTransition(fn: () => void): () => void {
+  stageGateListeners.add(fn);
+  return () => { stageGateListeners.delete(fn); };
+}
+
+/** 更新过渡门控状态并通知全部订阅者 */
+function setStageTransitioning(v: boolean): void {
+  if (stageTransitioning === v) return;
+  stageTransitioning = v;
+  stageGateListeners.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+}
+
+/**
  * 登录舞台宿主：挂在 rootContainer 之外、路由树之上（app.tsx 的 dataflowProvider 导出），
  * 因此 history.push('/overview') 让路由切到总览页时，粒子画布与卡片不会被卸载 ——
  * 它们继续盖在真实总览页上方完成 “卡片碎成粒子 → 散开 → 拼成整页 → 淡出” 的过渡。
@@ -26,11 +51,19 @@ export function LoginStageHost() {
     });
     return () => { try { unlisten(); } catch { /* ignore */ } };
   }, []);
+  /** 过渡结束：卸载舞台并等主页面完成一帧绘制后再放行更新弹窗 */
+  const handleFinished = useCallback(() => {
+    transitioningRef.current = false;
+    setVisible(false);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => setStageTransitioning(false));
+    });
+  }, []);
   if (!visible) return null;
   return (
     <LoginStageView
       transitioningRef={transitioningRef}
-      onFinished={() => { transitioningRef.current = false; setVisible(false); }}
+      onFinished={handleFinished}
     />
   );
 }
@@ -46,7 +79,7 @@ const LoginStageView: React.FC<{
   const [loading, setLoading] = useState(false);
   const [shake, setShake] = useState(false);
   const inputRef = useRef<InputRef | null>(null);
-  const { canvasRef, cardRef, leaving, fading, busyRef, leaveTo } = useLoginStage();
+  const { canvasRef, cardRef, leaving, fading, ready, busyRef, leaveTo } = useLoginStage();
 
   const showError = useCallback((msg: string) => {
     setError(msg);
@@ -80,6 +113,7 @@ const LoginStageView: React.FC<{
       // 粒子过渡：先让路由切到目标页（舞台盖在上面，用户看不到真实页面），
       // 等目标页 DOM 挂载后采样它作为粒子目标，再 morph → 淡出 → onFinished 卸载舞台。
       transitioningRef.current = true;
+      setStageTransitioning(true);
       await leaveTo({
         prepareTarget: async () => { history.push(target); },
         rootSelector: '.ant-pro-layout',
@@ -87,6 +121,10 @@ const LoginStageView: React.FC<{
       });
       onFinished();
     } catch (err: any) {
+      if (transitioningRef.current) {
+        transitioningRef.current = false;
+        setStageTransitioning(false);
+      }
       setLoading(false);
       showError(err?.message || '令牌不正确。');
     }
@@ -94,6 +132,7 @@ const LoginStageView: React.FC<{
 
   const stageClass = [
     'login-stage fixed inset-0 z-[1000] overflow-hidden',
+    ready ? 'ready' : '',
     leaving ? 'leaving' : '',
     fading ? 'fadeout' : '',
   ].join(' ');

@@ -83,6 +83,22 @@ canvas {
     z-index: 2;
     transition: opacity 0.28s ease, transform 0.28s ease;
   }
+  /* 粒子画布完成首帧前隐藏页面内容，避免“页面先显示、粒子后出现” */
+  .stage-grid,
+  .login-card,
+  .login-foot {
+    opacity: 0;
+  }
+  &.ready {
+    .stage-grid {
+      opacity: 1;
+      transition: opacity 0.2s ease;
+    }
+    .login-card,
+    .login-foot {
+      opacity: 1;
+    }
+  }
   &.leaving .login-card {
     opacity: 0;
     translate: -50% -50%; transform: translateY(-8px) scale(0.985);
