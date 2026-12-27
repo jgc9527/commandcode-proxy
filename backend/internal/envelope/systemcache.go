@@ -41,10 +41,11 @@ const (
 	coldTailMinAnchorLen = 1200
 	convStateTTL         = 6 * time.Hour
 
-	// msgRelocateMinBytes：长历史用户消息参与中段迁移的最小字节数（短消息改动不值得迁）。
+	// msgRelocateMinBytes：长历史用户消息参与稳定头迁移的最小字节数（短消息改动不值得迁）。
 	msgRelocateMinBytes = 4096
-	// msgRelocateMinStablePercent：长消息保留的前后缀至少占当前文本的百分比，只迁出小块随机抽样中段。
-	msgRelocateMinStablePercent = 80
+	// msgKeepGrowTolerance：沿用上一轮保留头的滞回阈值（本轮公共前缀比旧保留头多出不足该值时不再增长，
+	// 保持保留头跨轮逐字节一致，让缓存前缀能延续到后续消息）。
+	msgKeepGrowTolerance = 4096
 	// maxMsgBaselinesPerConv / msgBaselineBudgetBytes：长消息基线的内存上限（单会话条数 + 全局字节预算）。
 	maxMsgBaselinesPerConv = 4
 	msgBaselineBudgetBytes = 64 << 20
@@ -55,8 +56,9 @@ type placedInsert struct {
 	Text  string
 }
 
-// msgBaseline 是一条长历史用户消息的基线：kept 为上一轮实际发出的保留文本（未切分时为完整原文）。
+// msgBaseline 是一条长历史用户消息的基线：raw 为上一轮客户端原文，kept 为上一轮实际保留的稳定头部（未切分时为空）。
 type msgBaseline struct {
+	raw      string
 	kept     string
 	lastSeen int64
 }
@@ -74,6 +76,8 @@ type convState struct {
 	msgBaselines map[string]*msgBaseline
 	// lastTurnMoved 上一轮识别出的迁出片段哈希集合：客户端原样重发同一片段时不再重复追加到末尾。
 	lastTurnMoved map[string]bool
+	// lastEphemeral 上一轮从长历史消息迁出的临时尾部（只在本轮重放，不跨轮累积），用于重试幂等。
+	lastEphemeral string
 	lastSeen      int64
 }
 
@@ -91,7 +95,7 @@ func dropConvLocked(key string) {
 		return
 	}
 	for _, b := range st.msgBaselines {
-		msgBaselineBytes -= int64(len(b.kept))
+		msgBaselineBytes -= int64(len(b.raw) + len(b.kept))
 	}
 	if msgBaselineBytes < 0 {
 		msgBaselineBytes = 0
@@ -99,13 +103,13 @@ func dropConvLocked(key string) {
 	delete(convStore, key)
 }
 
-// setMsgBaselineLocked 写入或更新一条长消息基线，并维护单会话条数与全局字节预算（调用方须持有 convMu）。
-func setMsgBaselineLocked(convKey string, st *convState, key, kept string) {
+// setMsgBaselineLocked 写入或更新一条长消息基线（raw=本轮原文，kept=本轮保留头，未切分为空），并维护单会话条数与全局字节预算（调用方须持有 convMu）。
+func setMsgBaselineLocked(convKey string, st *convState, key, raw, kept string) {
 	if st.msgBaselines == nil {
 		st.msgBaselines = map[string]*msgBaseline{}
 	}
 	if old, ok := st.msgBaselines[key]; ok {
-		msgBaselineBytes -= int64(len(old.kept))
+		msgBaselineBytes -= int64(len(old.raw) + len(old.kept))
 	} else if len(st.msgBaselines) >= maxMsgBaselinesPerConv {
 		oldestKey := ""
 		var oldestSeen int64 = 1 << 62
@@ -116,12 +120,12 @@ func setMsgBaselineLocked(convKey string, st *convState, key, kept string) {
 			}
 		}
 		if oldestKey != "" {
-			msgBaselineBytes -= int64(len(st.msgBaselines[oldestKey].kept))
+			msgBaselineBytes -= int64(len(st.msgBaselines[oldestKey].raw) + len(st.msgBaselines[oldestKey].kept))
 			delete(st.msgBaselines, oldestKey)
 		}
 	}
-	st.msgBaselines[key] = &msgBaseline{kept: kept, lastSeen: time.Now().Unix()}
-	msgBaselineBytes += int64(len(kept))
+	st.msgBaselines[key] = &msgBaseline{raw: raw, kept: kept, lastSeen: time.Now().Unix()}
+	msgBaselineBytes += int64(len(raw) + len(kept))
 	evictMsgBaselinesLocked(convKey)
 }
 
@@ -141,7 +145,7 @@ func evictMsgBaselinesLocked(keepKey string) {
 			break
 		}
 		for k, b := range oldest.msgBaselines {
-			msgBaselineBytes -= int64(len(b.kept))
+			msgBaselineBytes -= int64(len(b.raw) + len(b.kept))
 			delete(oldest.msgBaselines, k)
 		}
 	}
@@ -687,10 +691,15 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 				}
 			}
 		}
-		params["messages"] = buildMessagesWithInserts(origMsgs, ins)
+		retryMsgs := buildMessagesWithInserts(origMsgs, ins)
+		if st.lastEphemeral != "" {
+			retryMsgs = appendEphemeralMessage(retryMsgs, st.lastEphemeral)
+		}
+		params["messages"] = retryMsgs
 		return 0
 	}
 
+	var ephemeralParts []string // 本轮临时尾部片段（只随本轮发送，不跨轮累积）
 	movedAll := make([]string, 0, 4) // 本轮识别出的全部迁出片段（含与上一轮相同的，用于更新去重集）
 	newMoved := make([]string, 0, 4) // 本轮需要新追加到末尾的片段（去重后）
 	prevMoved := st.lastTurnMoved
@@ -793,7 +802,9 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 		}
 	}
 
-	// ---- 2) 长历史用户消息：保留稳定前后缀，只迁出中间被重新抽样的片段 ----
+	// ---- 2) 长历史用户消息：保留跨轮稳定的头部，把逐轮重新抽样的剩余部分整体移到末尾 ----
+	// 保留头与上一轮原文换行对齐的公共前缀（带滞回避免逐轮漂移），其余内容作为「本轮临时尾部」
+	// 追加到消息列表末尾：内容不丢失、不跨轮累积，且上一轮的稳定头与客户端消息保持严格前缀可命中缓存。
 	if !anthropic {
 		now := time.Now().Unix()
 		for i, m := range origMsgs {
@@ -811,22 +822,44 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 			key := hashText(txt[:min(512, len(txt))])
 			base := st.msgBaselines[key]
 			if base == nil {
-				// 首次见到该长消息：只记录基线，下一轮才能判断哪些片段是逐轮变化的。
-				setMsgBaselineLocked(convKey, st, key, txt)
+				// 首次见到该长消息：只记录基线，下一轮才能确定稳定头部。
+				setMsgBaselineLocked(convKey, st, key, txt, "")
 				continue
 			}
 			base.lastSeen = now
-			if base.kept == txt {
-				continue // 与上一轮保留文本一致，无需改写
+			if base.raw == txt {
+				// 原文与上一轮完全一致：沿用上一轮的保留头，保证与上一轮 wire 逐字节一致。
+				if base.kept != "" && base.kept != txt {
+					keepTexts[i] = base.kept
+					ephemeralParts = append(ephemeralParts, txt[len(base.kept):])
+				}
+				continue
 			}
-			if keep, mid, ok := middleCut(txt, base.kept, msgRelocateMinStablePercent); ok {
-				setMsgBaselineLocked(convKey, st, key, keep)
+			// 与上一轮原文比较，取换行对齐的公共前缀作为本轮保留头，其余整体作为临时尾部。
+			lcp := commonPrefixLen(txt, base.raw)
+			cutP := lcp
+			if nl := strings.LastIndexByte(txt[:lcp], '\n'); nl >= 0 {
+				cutP = nl + 1
+			}
+			// 滞回：上一轮保留头仍是本轮前缀，且本轮公共前缀只比它多出不足阈值时，沿用旧保留头，
+			// 避免保留头每轮微小漂移导致缓存前缀在消息中间断开。
+			if base.kept != "" && len(base.kept) < len(txt) && txt[:len(base.kept)] == base.kept &&
+				cutP >= len(base.kept) && cutP-len(base.kept) < msgKeepGrowTolerance {
+				keep := base.kept
+				setMsgBaselineLocked(convKey, st, key, txt, keep)
 				keepTexts[i] = keep
-				addMoved(mid)
-			} else {
-				// 变化过大或无法安全切分：以本轮原文为新基线，保持原样发出。
-				setMsgBaselineLocked(convKey, st, key, txt)
+				ephemeralParts = append(ephemeralParts, txt[len(keep):])
+				continue
 			}
+			if cutP < middleCutMinKeepBytes || cutP >= len(txt) {
+				// 稳定头太短：以本轮原文为新基线，保持原样发出。
+				setMsgBaselineLocked(convKey, st, key, txt, "")
+				continue
+			}
+			keep := txt[:cutP]
+			setMsgBaselineLocked(convKey, st, key, txt, keep)
+			keepTexts[i] = keep
+			ephemeralParts = append(ephemeralParts, txt[cutP:])
 		}
 	}
 
@@ -851,7 +884,11 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 			}
 		}
 	}
+	ephemeral := strings.Join(ephemeralParts, "\n")
 	msgs := buildMessagesWithInserts(origMsgs, st.inserts)
+	if ephemeral != "" {
+		msgs = appendEphemeralMessage(msgs, ephemeral)
+	}
 	if kept != nil {
 		params["system"] = kept
 	}
@@ -864,6 +901,7 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 	}
 	st.lastClientFP = curFP
 	st.lastMsgKept = keepTexts
+	st.lastEphemeral = ephemeral
 	if len(movedAll) > 0 {
 		next := make(map[string]bool, len(movedAll))
 		for _, t := range movedAll {
@@ -872,7 +910,17 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 		st.lastTurnMoved = next
 	}
 	convMu.Unlock()
-	return len(movedAll)
+	return len(movedAll) + len(ephemeralParts)
+}
+
+// appendEphemeralMessage 在消息列表末尾追加一条 user 文本消息，用于承载长历史消息本轮迁出的临时尾部。
+// 固定放在末尾（客户端所有消息之后）可让上一轮的客户端消息整体保持严格前缀，最大化缓存命中。
+func appendEphemeralMessage(msgs []any, text string) []any {
+	if strings.TrimSpace(text) == "" {
+		return msgs
+	}
+	msg := map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": text}}}
+	return append(msgs, msg)
 }
 
 func snapshotBlocks(blocks []map[string]any) []map[string]any {

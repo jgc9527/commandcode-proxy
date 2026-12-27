@@ -96,9 +96,10 @@ func TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail(t *testing.T) {
 	}
 }
 
-// TestLongUserMessageMiddleCutAndPrefixStability 验证长历史用户消息中间被随机抽换时：
-// 保留稳定前后缀、只迁出中间变化段，且上一轮 wire messages 是本轮严格前缀、重试幂等。
-func TestLongUserMessageMiddleCutAndPrefixStability(t *testing.T) {
+// TestLongUserMessageStableHeadAndPrefixStability 验证长历史用户消息被逐轮重新抽样时：
+// 保留跨轮稳定的头部、其余内容作为临时尾部追加到末尾（不跨轮累积），
+// 上一轮的客户端消息保持严格前缀，且重试幂等。
+func TestLongUserMessageStableHeadAndPrefixStability(t *testing.T) {
 	resetConvStore()
 	head := strings.Repeat("世界书稳定条目 stable lorebook line\n", 200)
 	tail := strings.Repeat("设定尾部稳定条目 stable tail lore\n", 200)
@@ -118,32 +119,39 @@ func TestLongUserMessageMiddleCutAndPrefixStability(t *testing.T) {
 		t.Fatal("首轮不应改写长消息")
 	}
 
-	// 第 2 轮：保留前后缀，中段迁出到末尾 user 消息
+	// 第 2 轮：只保留稳定头，变化的中段与尾部整体迁出到末尾 user 消息
 	t2 := mk("随机条目 beta\n", 2)
 	RelocateDynamicSystem(t2, "mid-msg")
 	msgs2 := t2["params"].(map[string]any)["messages"].([]any)
 	got2, _ := userMessageText(msgs2[0].(map[string]any))
-	if got2 != head+tail {
-		t.Fatalf("第 2 轮长消息应保留稳定前后缀，got len %d want %d", len(got2), len(head+tail))
+	if got2 != head {
+		t.Fatalf("第 2 轮长消息应只保留稳定头，got len %d want %d", len(got2), len(head))
 	}
 	last2 := msgs2[len(msgs2)-1].(map[string]any)
-	if txt, _ := userMessageText(last2); !strings.Contains(txt, "随机条目 beta") {
-		t.Fatalf("迁出的随机中段应追加在末尾，got %q", txt)
+	if txt, _ := userMessageText(last2); !strings.Contains(txt, "随机条目 beta") || !strings.Contains(txt, tail) {
+		t.Fatalf("迁出的中段与尾部应追加在末尾，got len %d", len(txt))
 	}
 
-	// 第 3 轮换新中段：上一轮 wire messages 必须是本轮严格前缀（含消息改写与持久重放片段）
+	// 第 3 轮换新中段：上一轮的客户端消息（除末尾临时尾部）必须是本轮严格前缀
 	t3 := mk("随机条目 gamma\n", 3)
 	RelocateDynamicSystem(t3, "mid-msg")
 	msgs3 := t3["params"].(map[string]any)["messages"].([]any)
-	if len(msgs3) <= len(msgs2) {
-		t.Fatalf("第 3 轮应比第 2 轮更长：%d vs %d", len(msgs3), len(msgs2))
+	if len(msgs3) != len(msgs2)+2 {
+		t.Fatalf("第 3 轮应比第 2 轮多 2 条客户端消息：%d vs %d", len(msgs3), len(msgs2))
 	}
-	for i := range msgs2 {
+	for i := 0; i < len(msgs2)-1; i++ {
 		a, _ := json.Marshal(msgs2[i])
 		b, _ := json.Marshal(msgs3[i])
 		if string(a) != string(b) {
 			t.Fatalf("第 %d 条消息与上一轮不一致，前缀缓存会断", i)
 		}
+	}
+	if got3, _ := userMessageText(msgs3[0].(map[string]any)); got3 != head {
+		t.Fatalf("第 3 轮稳定头必须与第 2 轮逐字节一致，got len %d", len(got3))
+	}
+	last3 := msgs3[len(msgs3)-1].(map[string]any)
+	if txt, _ := userMessageText(last3); !strings.Contains(txt, "随机条目 gamma") || !strings.Contains(txt, tail) {
+		t.Fatalf("第 3 轮临时尾部应为新内容，got len %d", len(txt))
 	}
 
 	// 重试同一 body 必须得到完全相同的信封（不重复追加、消息改写原样重放）

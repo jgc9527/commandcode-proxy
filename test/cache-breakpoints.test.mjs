@@ -444,7 +444,7 @@ test('R12 chat：大 system 块中间随机抽样时保留前后缀、只迁出�
   } finally { await s.close(); }
 });
 
-test('R13 chat：长历史 user 消息（世界书/设定卡）中间随机抽样时保留前后缀、只迁出中段', async () => {
+test('R13 chat：长历史 user 消息（世界书/设定卡）中间随机抽样时保留稳定头、其余整体作为临时尾部追加到末尾', async () => {
   const s = await setup();
   try {
     const head = Array.from({ length: 200 }, (_, i) => `Lorebook stable head entry ${i} keep`).join('\n') + '\n';
@@ -465,17 +465,21 @@ test('R13 chat：长历史 user 消息（世界书/设定卡）中间随机抽�
     const t2 = await wire(s, '/v1/chat/completions', mk('random entry BETA\n', [
       { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
     ]));
-    assert.equal(textParts(t2.params.messages[1])[0].text, head + tail, '第 2 轮长消息保留稳定前后缀，只迁出中间变化段');
-    assert.ok(textParts(lastMsg(t2.params)).some(p => p.text.includes('random entry BETA')), '迁出中段追加在末尾');
+    assert.equal(textParts(t2.params.messages[1])[0].text, head, '第 2 轮长消息只保留跨轮稳定的头部');
+    const tail2 = textParts(lastMsg(t2.params)).map(p => p.text).join('');
+    assert.ok(tail2.includes('random entry BETA') && tail2.includes(tail), '迁出的中段与尾部整体追加在末尾');
 
     const t3 = await wire(s, '/v1/chat/completions', mk('random entry GAMMA\n', [
       { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
       { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' },
     ]));
-    assert.equal(textParts(t3.params.messages[1])[0].text, head + tail, '后续轮长消息保留文本逐字节稳定');
-    const prev = t2.params.messages.map(m => JSON.stringify(m));
+    assert.equal(textParts(t3.params.messages[1])[0].text, head, '后续轮长消息保留头逐字节稳定');
+    const tail3 = textParts(lastMsg(t3.params)).map(p => p.text).join('');
+    assert.ok(tail3.includes('random entry GAMMA') && tail3.includes(tail), '新临时尾部随本轮追加，不跨轮累积');
+    assert.equal(t3.params.messages.length, t2.params.messages.length + 2, '临时尾部不跨轮累积，只新增 2 条客户端消息');
+    const prev = t2.params.messages.slice(0, -1).map(m => JSON.stringify(m));
     assert.deepEqual(t3.params.messages.slice(0, prev.length).map(m => JSON.stringify(m)), prev,
-      '上一轮 wire messages 必须是本轮严格前缀（含消息改写与持久重放片段）');
+      '上一轮客户端消息必须是本轮严格前缀（末尾临时尾部除外）');
   } finally { await s.close(); }
 });
 
