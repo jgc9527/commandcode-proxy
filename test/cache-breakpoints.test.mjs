@@ -319,17 +319,18 @@ test('R6 多会话隔离：相同首句但不同 session 的两条并发会话�
   } finally { await s.close(); }
 });
 
-test('R7 大体积 system 模板块：模板头切换时不把整块搬入消息，动态小块仍搬出', async () => {
+test('R7 大体积 system 模板块：变化的大块整块移出 system，稳定块保留，动态小块仍搬出', async () => {
   const s = await setup();
   try {
     const big = (v) => 'BIG TEMPLATE ' + v + '\n' + 'x'.repeat(3000);
     const t1 = [{ role: 'user', content: 'hi' }];
     const t2 = [...t1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'again' }];
-    await wire(s, '/v1/messages', { model: 'm', max_tokens: 100, stream: true, system: [{ type: 'text', text: big(1) }, { type: 'text', text: 'small env 1' }], messages: t1 });
-    const second = await wire(s, '/v1/messages', { model: 'm', max_tokens: 100, stream: true, system: [{ type: 'text', text: big(2) }, { type: 'text', text: 'small env 2' }], messages: t2 });
-    assert.ok(sysTexts(second.params).some(t => t.startsWith('BIG TEMPLATE 2')), '大模板块本身留在 system');
-    assert.ok(!sysTexts(second.params).some(t => t.includes('small env 2')), '动态小块被搬出 system');
-    assert.ok(textParts(lastMsg(second.params)).some(p => p.text.includes('small env 2')), '小块动态持久写入 user 消息');
+    const mk = (v, small, msgs) => ({ model: 'm', max_tokens: 100, stream: true, system: [{ type: 'text', text: 'stable main' }, { type: 'text', text: big(v) }, { type: 'text', text: small }], messages: msgs });
+    await wire(s, '/v1/messages', mk(1, 'small env 1', t1));
+    const second = await wire(s, '/v1/messages', mk(2, 'small env 2', t2));
+    assert.deepEqual(sysTexts(second.params).map(t => t.trim()), ['stable main'], '变化的大模板块与动态小块都被搬出 system，只保留稳定块');
+    assert.ok(JSON.stringify(second.params.messages).includes('BIG TEMPLATE 2'), '变化的大块整块写入末尾临时尾部 user 消息');
+    assert.ok(JSON.stringify(second.params.messages).includes('small env 2'), '小块动态持久写入 user 消息');
   } finally { await s.close(); }
 });
 
@@ -412,9 +413,9 @@ test('R10 图片裁剪保留「最新连续后缀」：装不下的中段图之�
   } finally { await s.close(); }
 });
 
-// ── R12：稳定长文中段被随机抽换时保留前后缀、只迁出中段（真实负载驱动） ──
+// ── R12：逐轮变化的大 system 块整块移出 system 前缀区、作为本轮临时尾部追加到消息末尾 ──
 
-test('R12 chat：大 system 块中间随机抽样时保留前后缀、只迁出中段，后续轮保留块逐字节稳定', async () => {
+test('R12 chat：变化的大 system 块移出 system（prompt 最前）到消息末尾，system 只保留稳定块且逐字节稳定', async () => {
   const s = await setup();
   try {
     const head = Array.from({ length: 120 }, (_, i) => `Stable rule head line ${i} keep before`).join('\n') + '\n';
@@ -422,25 +423,27 @@ test('R12 chat：大 system 块中间随机抽样时保留前后缀、只迁出�
     const base = [{ role: 'user', content: 'q0' }, { role: 'assistant', content: 'a0' }, { role: 'user', content: 'u1' }];
     const mk = (mid, extra) => ({
       model: 'm', stream: true,
-      messages: [{ role: 'system', content: head + mid + tail }, ...base, ...extra],
+      messages: [{ role: 'system', content: 'stable main system' }, { role: 'system', content: head + mid + tail }, ...base, ...extra],
     });
     const t1 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick A\n', []));
-    assert.equal(t1.params.system[0].text, head + '### PLOT random pick A\n' + tail, '冷启动首轮大块保持原样作为基线');
+    assert.equal(t1.params.system.length, 2, '冷启动首轮大块保持原样作为基线');
+    assert.equal(t1.params.system[1].text, head + '### PLOT random pick A\n' + tail, '冷启动首轮大块保持原样作为基线');
 
     const t2 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick B\n', [
       { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
     ]));
-    assert.equal(t2.params.system[0].text, head + tail, '第 2 轮保留换行对齐的公共前缀 + 公共后缀，只迁出中间变化段');
-    assert.ok(JSON.stringify(t2.params.messages).includes('### PLOT random pick B'), '迁出的中段作为末尾 user 消息持久重放');
+    assert.deepEqual(t2.params.system.map(b => b.text.trim()), ['stable main system'], '变化的大 system 块整体移出 system 前缀区，只保留稳定块');
+    assert.ok(JSON.stringify(t2.params.messages.slice(-1)).includes('### PLOT random pick B'), '整块内容作为末尾临时尾部追加');
 
     const t3 = await wire(s, '/v1/chat/completions', mk('### PLOT random pick C\n', [
       { role: 'assistant', content: 'a1' }, { role: 'user', content: 'u2' },
       { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' },
     ]));
-    assert.equal(t3.params.system[0].text, head + tail, '后续轮保留块逐字节稳定');
-    const prev = t2.params.messages.map(m => JSON.stringify(m));
+    assert.deepEqual(t3.params.system.map(b => b.text.trim()), ['stable main system'], '后续轮 system 区逐字节稳定（上一轮前缀才能命中）');
+    assert.equal(t3.params.messages.length, t2.params.messages.length + 2, '临时尾部不跨轮累积，只新增 2 条客户端消息');
+    const prev = t2.params.messages.slice(0, -1).map(m => JSON.stringify(m));
     assert.deepEqual(t3.params.messages.slice(0, prev.length).map(m => JSON.stringify(m)), prev,
-      '上一轮 wire messages 必须是本轮严格前缀（否则上一轮完整前缀缓存无法命中）');
+      '上一轮客户端消息必须是本轮严格前缀（末尾临时尾部除外）');
   } finally { await s.close(); }
 });
 

@@ -8,9 +8,11 @@
 //     重放，使上一轮 wire 请求成为本轮的严格前缀。实测 t2 起稳定 97.8~98.2%（纯静态上限 98.9%）。
 //   - New API 会把多个 system 块无分隔拼成单个大字符串；若其尾部带动态内容，用「与上一轮实际发出的 system
 //     做 LCP 换行符对齐切尾」剥出动态尾段，保留块的字节（含换行）一字不改。
-//   - 客户端每轮随机抽样的片段也可能插在稳定长文的「中间」（例如世界书/设定卡整段重发，只替换中间
-//     一小段）：此时只切尾会把后面的稳定内容一并搬走并逐轮重复，正确做法是保留换行对齐的公共前缀 +
-//     公共后缀，只迁出中间变化段；长历史用户消息同理（否则整条消息之后的前缀缓存全部失效）。
+//   - 上游 prompt 顺序是 system 块在前、messages 在后，故逐轮变化的大 system 块（角色状态/规则块）
+//     留在 params.system 会每轮在 prompt 最前端断开前缀：整块移到消息末尾的临时尾部（不跨轮累积），
+//     params.system 只保留稳定块；单块合并 system（移出会迁空）退回 LCP 尾切保留稳定前缀。
+//   - 长历史用户消息（世界书/设定卡）每轮被重新抽样：保留跨轮稳定的头部，其余整体作为本轮临时尾部
+//     追加到末尾（不跨轮累积），避免在消息中间断开前缀、也不让请求体积逐轮膨胀。
 package envelope
 
 import (
@@ -32,10 +34,10 @@ const (
 	maxConvStates = 2048
 	// maxDynamicBlockLen：只有小于该长度的块才允许作为动态块整块迁出。
 	maxDynamicBlockLen = 2000
-	// lcpMinKeepBytes / lcpMaxTailBytes：大合并块 LCP 尾切安全边界。
+	// lcpMinKeepBytes / lcpMaxTailBytes：单块合并 system 的 LCP 尾切安全边界。
 	lcpMinKeepBytes = 1000
 	lcpMaxTailBytes = 2000
-	// middleCutMinKeepBytes：中段迁移要求公共前缀与公共后缀各自至少保留的字节数（防偶然短匹配误切）。
+	// middleCutMinKeepBytes：长历史用户消息稳定头迁移要求保留头至少达到的字节数（防偶然短匹配误切）。
 	middleCutMinKeepBytes = 1000
 	// coldTailMinAnchorLen：冷启动只搬「非断点小块」且前面存在带断点块或至少这么大的稳定锚点块。
 	coldTailMinAnchorLen = 1200
@@ -480,89 +482,6 @@ func commonPrefixLen(a, b string) int {
 	return i
 }
 
-// commonSuffixLen 返回两个字符串的公共后缀字节数，最多比较 limit 字节。
-func commonSuffixLen(a, b string, limit int) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	if limit < n {
-		n = limit
-	}
-	i := 0
-	for i < n && a[len(a)-1-i] == b[len(b)-1-i] {
-		i++
-	}
-	return i
-}
-
-// middleCut 在 cur 与基线 base 之间保留「换行对齐的公共前缀 + 换行对齐的公共后缀」，只剥出中间变化段。
-// 典型场景：客户端每轮随机抽样后把片段插在稳定长文中间（世界书/设定卡/规则块）。
-// minStablePercent 要求保留部分至少占当前文本的百分比；成功时返回保留文本（前缀+后缀）与迁出中段。
-// 保留的前后缀都落在完整行边界上，且基线本身是上一轮的保留文本时，本轮结果与上一轮逐字节一致。
-func middleCut(cur, base string, minStablePercent int) (keep, mid string, ok bool) {
-	if len(cur) == 0 || len(base) == 0 {
-		return "", "", false
-	}
-	lcp := commonPrefixLen(cur, base)
-	if lcp < middleCutMinKeepBytes {
-		return "", "", false
-	}
-	// 前缀按换行对齐：只在完整行边界切，保证保留文本的字节在后续轮次稳定不变。
-	cutP := lcp
-	if nl := strings.LastIndexByte(cur[:lcp], '\n'); nl >= 0 {
-		cutP = nl + 1
-	}
-	if cutP < middleCutMinKeepBytes {
-		return "", "", false
-	}
-	// 后缀比较上限取两侧去掉已保留前缀后的长度，避免公共后缀与前缀重叠导致保留文本逐轮漂移。
-	limit := len(cur) - cutP
-	if b := len(base) - cutP; b < limit {
-		limit = b
-	}
-	if limit < middleCutMinKeepBytes {
-		return "", "", false
-	}
-	lcs := commonSuffixLen(cur, base, limit)
-	if lcs < middleCutMinKeepBytes {
-		return "", "", false
-	}
-	sufStart := len(cur) - lcs
-	// 后缀对齐到行首：把差异所在的不完整行留给中段迁出，保留部分只含完整稳定行。
-	if sufStart > cutP && cur[sufStart-1] != '\n' {
-		idx := strings.IndexByte(cur[sufStart:], '\n')
-		if idx < 0 {
-			return "", "", false
-		}
-		sufStart += idx + 1
-	}
-	if sufStart <= cutP || len(cur)-sufStart < middleCutMinKeepBytes {
-		return "", "", false
-	}
-	if (cutP+(len(cur)-sufStart))*100 < len(cur)*minStablePercent {
-		return "", "", false
-	}
-	return cur[:cutP] + cur[sufStart:], cur[cutP:sufStart], true
-}
-
-// middleCutAgainst 在上一轮实际发出的 system 块快照里挑选保留字节最多的基线块做中段切分。
-func middleCutAgainst(cur string, lastWireSys []map[string]any, minStablePercent int) (keep, mid string, ok bool) {
-	bestKeep := 0
-	for _, wb := range lastWireSys {
-		base := strOf(wb["text"])
-		if base == "" {
-			continue
-		}
-		k, m, ok := middleCut(cur, base, minStablePercent)
-		if ok && len(k) > bestKeep {
-			bestKeep = len(k)
-			keep, mid = k, m
-		}
-	}
-	return keep, mid, bestKeep > 0
-}
-
 // userMessageText 取单文本 user 消息的文本（string 或仅含一个 text 块）；多块/含图消息不参与中段迁移。
 func userMessageText(m map[string]any) (string, bool) {
 	if strOf(m["role"]) != "user" {
@@ -724,11 +643,11 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 	// ---- 1) system 块迁移 ----
 	var kept []map[string]any
 	if len(blocks) > 0 {
+		ephemeralStart := len(ephemeralParts)
 		prevHashes := hashSystemBlocks(st.lastWireSys)
 		curHashes := hashSystemBlocks(blocks)
 		move := make([]bool, len(blocks))
-		blockKeep := make([]string, len(blocks))
-		blockMoved := make([]string, len(blocks))
+		bigMoved := make([]bool, len(blocks))
 
 		if len(prevHashes) == 0 {
 			if !anthropic {
@@ -760,21 +679,25 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 					continue
 				}
 				if !anthropic {
-					// 优先中段迁移：保留稳定前后缀，只迁出中间变化段（避免把后面的稳定长文一并搬走）。
-					if keep, mid, ok := middleCutAgainst(t, st.lastWireSys, 50); ok {
-						blockKeep[i], blockMoved[i] = keep, mid
-						continue
-					}
-					// 退回 LCP 尾切：只适用于尾部动态且尾段不长的大块。
-					if keepText, tailText, ok := lcpCutTail(t, st.lastWireSys); ok {
-						blockKeep[i], blockMoved[i] = keepText, tailText
-					}
+					// 大动态 system 块位于 prompt 最前端的 system 区，只要它变化，后面的世界书/历史/其余块都会失配：
+					// 整块移到消息末尾作为本轮临时尾部（与长历史 user 消息一致，不跨轮累积），system 区只保留稳定块。
+					bigMoved[i] = true
 				}
 			}
 		}
 
 		kept = make([]map[string]any, 0, len(blocks))
 		sysMoved := make([]string, 0, len(blocks))
+		// 统计能留在 system 的稳定块数量：为 0 时大块不能整块移出（否则 system 变空），退回 LCP 尾切保留稳定前缀。
+		stableBlocks := 0
+		for i, b := range blocks {
+			if move[i] || bigMoved[i] {
+				continue
+			}
+			if strings.TrimSpace(strOf(b["text"])) != "" {
+				stableBlocks++
+			}
+		}
 		for i, b := range blocks {
 			if move[i] {
 				if t := strOf(b["text"]); strings.TrimSpace(t) != "" {
@@ -782,12 +705,25 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 				}
 				continue
 			}
-			if blockMoved[i] != "" {
-				nb := cloneMap(b)
-				nb["text"] = blockKeep[i]
-				// 原断点保留给前缀（前缀与历史稳定前缀逐字节一致，命中更稳）
-				kept = append(kept, nb)
-				sysMoved = append(sysMoved, blockMoved[i])
+			if bigMoved[i] {
+				t := strOf(b["text"])
+				if strings.TrimSpace(t) == "" {
+					kept = append(kept, b)
+					continue
+				}
+				if stableBlocks > 0 {
+					ephemeralParts = append(ephemeralParts, t)
+					continue
+				}
+				// 单块合并 system（New API 拼接形态）：保留与上一轮一致的稳定前缀，只把动态尾段移到末尾。
+				if keepText, tailText, ok := lcpCutTail(t, st.lastWireSys); ok {
+					nb := cloneMap(b)
+					nb["text"] = keepText
+					kept = append(kept, nb)
+					ephemeralParts = append(ephemeralParts, tailText)
+					continue
+				}
+				kept = append(kept, b)
 				continue
 			}
 			kept = append(kept, b)
@@ -796,6 +732,7 @@ func RelocateDynamicSystem(ccBody map[string]any, convKey string) int {
 		if !hasNonEmptySystem(kept) {
 			kept = blocks
 			sysMoved = sysMoved[:0]
+			ephemeralParts = ephemeralParts[:ephemeralStart]
 		}
 		for _, t := range sysMoved {
 			addMoved(t)

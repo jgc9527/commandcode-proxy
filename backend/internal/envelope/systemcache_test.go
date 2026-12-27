@@ -45,9 +45,10 @@ func resetConvStore() {
 	convMu.Unlock()
 }
 
-// TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail 验证大 system 块中间被随机抽换时：
-// 保留换行对齐的公共前缀 + 公共后缀、只迁出中间变化段，且后续轮保留块逐字节稳定、重复中段不重复追加。
-func TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail(t *testing.T) {
+// TestLargeDynamicSystemBlockMovedToEphemeralTail 验证逐轮变化的大 system 块：
+// 因为 system 区位于 prompt 最前端，任何变化都会让其后内容全部失配，故整块移出 system、
+// 作为本轮临时尾部追加到消息末尾（不跨轮累积），system 区只保留稳定块。
+func TestLargeDynamicSystemBlockMovedToEphemeralTail(t *testing.T) {
 	resetConvStore()
 	head := strings.Repeat("稳定设定行 stable rule line\n", 120)
 	tail := strings.Repeat("稳定规则尾部 stable tail line\n", 120)
@@ -57,42 +58,49 @@ func TestMiddleCutLargeSystemBlockKeepsStableHeadAndTail(t *testing.T) {
 		for i := 0; i < extraTurns; i++ {
 			msgs = append(msgs, map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "a"}}}, userMsg("q"))
 		}
-		return buildTestBody([]string{"short sys", block(mid)}, msgs)
+		return buildTestBody([]string{"stable sys", block(mid)}, msgs)
 	}
 
 	// 首轮冷启动：无法判断哪段是随机的，大块保持原样作为基线
 	t1 := mk("随机段落 A random pick one\n", 0)
-	RelocateDynamicSystem(t1, "mid-sys")
-	if got := sysTexts(t1)[1]; got != block("随机段落 A random pick one\n") {
-		t.Fatalf("冷启动首轮不应改动大块，got len %d", len(got))
+	RelocateDynamicSystem(t1, "big-sys")
+	if got := sysTexts(t1); len(got) != 2 || got[1] != block("随机段落 A random pick one\n") {
+		t.Fatalf("冷启动首轮不应改动大块，sys=%d", len(got))
 	}
 
-	// 第 2 轮：保留稳定前后缀，只迁出中间变化段
+	// 第 2 轮：变化的大块整体移出 system，稳定块保留；整块内容作为末尾临时尾部
 	t2 := mk("随机段落 B random pick two\n", 1)
-	if n := RelocateDynamicSystem(t2, "mid-sys"); n == 0 {
-		t.Fatal("第 2 轮应识别并迁出中间变化段")
+	if n := RelocateDynamicSystem(t2, "big-sys"); n == 0 {
+		t.Fatal("第 2 轮应识别并移出变化的大 system 块")
 	}
-	if got := sysTexts(t2)[1]; got != head+tail {
-		t.Fatalf("保留块应为换行对齐的公共前缀+公共后缀，got len %d want %d", len(got), len(head+tail))
+	if got := sysTexts(t2); len(got) != 1 || got[0] != "stable sys" {
+		t.Fatalf("system 区应只保留稳定块，got %d 块", len(got))
+	}
+	p2 := t2["params"].(map[string]any)
+	m2 := p2["messages"].([]any)
+	last2 := m2[len(m2)-1].(map[string]any)
+	body2, _ := userMessageText(last2)
+	if body2 != block("随机段落 B random pick two\n") {
+		t.Fatalf("变化的大 system 块应整块追加为末尾 user 消息，got len %d", len(body2))
 	}
 
-	// 第 3 轮换新随机中段：保留块必须逐字节稳定（否则 system 前缀缓存仍会断）
+	// 第 3 轮换新随机中段：system 仍只保留稳定块，新内容作为本轮临时尾部，不累积
 	t3 := mk("随机段落 C random pick three\n", 2)
-	RelocateDynamicSystem(t3, "mid-sys")
-	if got := sysTexts(t3)[1]; got != head+tail {
-		t.Fatalf("后续轮保留块必须逐字节稳定，got len %d", len(got))
+	RelocateDynamicSystem(t3, "big-sys")
+	if got := sysTexts(t3); len(got) != 1 || got[0] != "stable sys" {
+		t.Fatalf("后续轮 system 区必须逐字节稳定，got %d 块", len(got))
 	}
-	if n := len(t3["params"].(map[string]any)["messages"].([]any)); n <= len(t2["params"].(map[string]any)["messages"].([]any)) {
-		t.Fatalf("新中段应追加为末尾消息，t2 msgs=%d t3 msgs=%d", len(t2["params"].(map[string]any)["messages"].([]any)), n)
+	m3 := len(t3["params"].(map[string]any)["messages"].([]any))
+	if m3 != len(m2)+2 {
+		t.Fatalf("临时尾部不跨轮累积：t2 msgs=%d t3 msgs=%d（期望仅新增一轮 assistant+user）", len(m2), m3)
 	}
 
-	// 第 4 轮客户端原样重发第 3 轮的同一中段（仅新增对话轮次）：不得重复追加同一片段
+	// 第 4 轮客户端原样重发第 3 轮的同一大块（仅新增对话轮次）：system 仍稳定，消息仅新增本轮对话
 	t4 := mk("随机段落 C random pick three\n", 3)
-	RelocateDynamicSystem(t4, "mid-sys")
-	m3 := len(t3["params"].(map[string]any)["messages"].([]any))
+	RelocateDynamicSystem(t4, "big-sys")
 	m4 := len(t4["params"].(map[string]any)["messages"].([]any))
 	if m4 != m3+2 {
-		t.Fatalf("同一中段重发不应新增迁出消息：t3=%d t4=%d（期望仅新增一轮 assistant+user）", m3, m4)
+		t.Fatalf("同一大块重发不应额外累积：t3=%d t4=%d（期望仅新增一轮 assistant+user）", m3, m4)
 	}
 }
 
@@ -266,7 +274,9 @@ func TestRelocateKeepsBytesAndAvoidsEmptySystem(t *testing.T) {
 	}
 }
 
-func TestLcpCutTailOnMergedSingleBlockAndRetryIdempotency(t *testing.T) {
+// TestSingleBlockLcpCutTailAndRetryIdempotency 验证单块合并 system（New API 拼接形态）：
+// 整块移出会让 system 变空，故退回 LCP 尾切保留稳定前缀、动态尾段移到末尾，且重试幂等。
+func TestSingleBlockLcpCutTailAndRetryIdempotency(t *testing.T) {
 	resetConvStore()
 	base := strings.Repeat("prefix rule line\n", 150) // 2550 chars of prefix lines
 	mkBody := func(tail string) map[string]any {
